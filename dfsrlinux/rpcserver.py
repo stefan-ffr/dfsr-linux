@@ -28,6 +28,7 @@ MAX_PARTIAL = 16                # incomplete requests per connection
 MAX_CONNECTIONS = 200
 MAX_ANONYMOUS = 100             # of these not authenticated (yet)
 MAX_PER_ADDRESS = 32
+MAX_PER_PRINCIPAL = 32          # authenticated, from any address
 MAX_PER_NETWORK = 64            # not authenticated, per IPv6 /64
 IDLE_TIMEOUT = 24 * 3600        # waiting for changes can take long
 LOGIN_TIMEOUT = 30              # whole life of an unauthenticated connection
@@ -97,6 +98,7 @@ class Call:
 class _Connection:
     def __init__(self, server, sock, address):
         self.address, self.network = address, _network(address)
+        self.principal = None
         self._server, self._sock = server, sock
         # Same socket with its own timeout: nobody waits for a slow reader.
         self._out = sock.dup()
@@ -213,6 +215,8 @@ class _Connection:
         token = self._security.step(pdu.token)
         if self._security.complete:
             self._security.check_established()
+            if not self._server.admit_principal(self, self._security.peer):
+                raise dcerpc.RpcError("refused %s" % self._security.peer)
             self._ready = True
             log.info("authenticated %s", self.peer)
         return token
@@ -309,12 +313,13 @@ class _Connection:
 
 
 def _network(address):
-    """The IPv6 /64, in which one host can use any number of addresses.
-    None for IPv4 and link-local addresses."""
-    address = ipaddress.ip_address(address.partition("%")[0])
-    if address.version == 4 or address.ipv4_mapped or address.is_link_local:
+    """The IPv6 /64 and its scope, in which one host can use any number of
+    addresses. None for IPv4."""
+    address, _, scope = address.partition("%")
+    address = ipaddress.ip_address(address)
+    if address.version == 4 or address.ipv4_mapped:
         return None
-    return ipaddress.ip_network((address, 64), strict=False)
+    return ipaddress.ip_network((address, 64), strict=False), scope
 
 
 def _shutdown(sock):
@@ -326,10 +331,12 @@ def _shutdown(sock):
 
 class Server:
     """Listens on one port for one interface. keytab=None means that clients
-    are not authenticated, which is meant for the endpoint mapper only."""
+    are not authenticated, which is meant for the endpoint mapper only.
+    allowed(principal) decides who may stay connected, default: everybody."""
 
     def __init__(self, interface, handler, address="::", port=0, keytab=None,
-                 fragment=MAX_FRAGMENT):
+                 fragment=MAX_FRAGMENT, allowed=None):
+        self._allowed = allowed
         self.interface, self.handler = interface, handler
         self.keytab, self.fragment = keytab, fragment
         self._closed = False
@@ -382,6 +389,15 @@ class Server:
                 return False
             self._connections.add(new)
             return True
+
+    def admit_principal(self, connection, principal):
+        """Called when the client has proven who it is."""
+        if self._allowed and not self._allowed(principal):
+            return False
+        with self._lock:
+            connection.principal = principal
+            return sum(c.principal == principal
+                       for c in self._connections) <= MAX_PER_PRINCIPAL
 
     def _drop(self, sock, connection):
         with self._lock:

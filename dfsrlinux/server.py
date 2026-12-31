@@ -78,6 +78,11 @@ class Handler:
         for guid, (_, source) in folders.items():
             source.subscribe(lambda guid=guid: self._changed(guid))
 
+    def is_partner(self, principal):
+        """For rpcserver.Server(allowed=...)."""
+        return any(session.principal == principal.lower()
+                   for session in self._sessions.values())
+
     def handle(self, call):
         if call.opnum == frstrans.OP_ASYNC_POLL:
             self._async_poll(call)

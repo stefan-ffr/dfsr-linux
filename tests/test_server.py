@@ -131,8 +131,23 @@ class Limits(unittest.TestCase):
                          rpcserver._network("fd00::ffff:2"))
         self.assertNotEqual(rpcserver._network("fd00:0:0:1::1"),
                             rpcserver._network("fd00::1"))
-        for address in ["192.0.2.1", "::ffff:192.0.2.1", "fe80::1%eth0"]:
+        self.assertEqual(rpcserver._network("fe80::1%eth0"),
+                         rpcserver._network("fe80::2%eth0"))
+        self.assertNotEqual(rpcserver._network("fe80::1%eth0"),
+                            rpcserver._network("fe80::1%eth1"))
+        for address in ["192.0.2.1", "::ffff:192.0.2.1"]:
             self.assertIsNone(rpcserver._network(address))
+
+    def test_principals(self):
+        s = self.serve()
+        s._allowed = lambda principal: principal != "stranger"
+        new = [mock.Mock(principal=None) for _ in range(3)]
+        s._connections.update(new)
+        with mock.patch.object(rpcserver, "MAX_PER_PRINCIPAL", 1):
+            self.assertFalse(s.admit_principal(new[0], "stranger"))
+            self.assertTrue(s.admit_principal(new[0], "a"))
+            self.assertFalse(s.admit_principal(new[1], "a"))
+            self.assertTrue(s.admit_principal(new[2], "b"))
 
     def test_errors_do_not_end_the_server(self):
         port = self.serve().port
@@ -280,6 +295,11 @@ class FrsServer(unittest.TestCase):
             client.request_version_vector(1, self.conn, self.volume.folder)
         self.refused(1450, client.request_version_vector, 1, self.conn,
                      self.volume.folder)
+
+    def test_is_partner(self):
+        handler = server.Handler({uuid4(): (uuid4(), "FS1$@EXAMPLE.TEST")}, {})
+        self.assertTrue(handler.is_partner("fs1$@EXAMPLE.TEST"))
+        self.assertFalse(handler.is_partner("fs2$@EXAMPLE.TEST"))
 
     def test_other_principal_is_refused(self):
         self.handler._sessions[self.conn].principal = "other$@example.test"
