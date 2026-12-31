@@ -27,10 +27,13 @@ class Base(unittest.TestCase):
 
     def sync(self):
         state = receiver.State(os.path.join(self.dir, "state"))
+        worker = None
         try:
-            result, _ = receiver.Receiver(
-                self.root, state, self.volume.folder).synchronize(self.volume, None)
+            worker = receiver.Receiver(self.root, state, self.volume.folder)
+            result, _ = worker.synchronize(self.volume, None)
         finally:
+            if worker:
+                worker.close()
             state.close()
         return result
 
@@ -148,6 +151,29 @@ class Receive(Base):
         self.assertEqual((result.stored, result.skipped, result.failed),
                          (5, 2, 0))
         self.assertFalse(any(self.sync()))
+
+    def test_staging_swapped_during_the_download(self):
+        v = self.volume
+        a = v.add("a", b"1")
+        self.sync()
+        outside = os.path.join(self.dir, "outside")
+        os.mkdir(outside)
+        staging = os.path.join(self.root, receiver.STAGING)
+        original = v.download
+
+        def swap(connection, update):
+            os.rename(staging, staging + "-moved")
+            os.symlink(outside, staging)
+            return original(connection, update)
+
+        v.download = swap
+        v.write(a, b"2")
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(os.listdir(outside), [])
+        with open(os.path.join(self.root, "a"), "rb") as f:
+            self.assertEqual(f.read(), b"2")
+        with self.assertRaises(OSError):  # the next start refuses the link
+            self.sync()
 
     def test_directory_swapped_during_the_download(self):
         """Metadata must reach the opened directory, not its path."""
