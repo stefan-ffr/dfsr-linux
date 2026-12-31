@@ -4,13 +4,13 @@ One thread reads each TCP connection. A handler gets Call objects and answers
 them at once or later from any thread, which AsyncPoll needs.
 """
 
-import collections
 import ipaddress
 import itertools
 import logging
 import socket
 import struct
 import threading
+import time
 
 from . import dcerpc
 from .dcerpc import (AUTH3, BIND, BIND_ACK, BIND_NAK, FAULT, FIRST, HEADER_SIGN,
@@ -27,7 +27,8 @@ MAX_REQUEST = 4 * 1024 * 1024
 MAX_PARTIAL = 16                # incomplete requests per connection
 MAX_CONNECTIONS = 200
 MAX_ANONYMOUS = 100             # of these not authenticated (yet)
-MAX_PER_ADDRESS = 32            # per IPv4 address or IPv6 /64 network
+MAX_PER_ADDRESS = 32
+MAX_PER_NETWORK = 64            # not authenticated, per IPv6 /64
 IDLE_TIMEOUT = 24 * 3600        # waiting for changes can take long
 LOGIN_TIMEOUT = 30              # whole life of an unauthenticated connection
 SEND_TIMEOUT = 10
@@ -94,7 +95,8 @@ class Call:
 
 
 class _Connection:
-    def __init__(self, server, sock):
+    def __init__(self, server, sock, address):
+        self.address, self.network = address, _network(address)
         self._server, self._sock = server, sock
         # Same socket with its own timeout: nobody waits for a slow reader.
         self._out = sock.dup()
@@ -306,14 +308,13 @@ class _Connection:
                 struct.pack("<IHBxII", 0, context, 0, status, 0)))
 
 
-def _origin(address):
-    """What counts as one address: a host easily owns a whole IPv6 /64."""
+def _network(address):
+    """The IPv6 /64, in which one host can use any number of addresses.
+    None for IPv4 and link-local addresses."""
     address = ipaddress.ip_address(address.partition("%")[0])
-    if address.version == 6:
-        if address.ipv4_mapped:
-            return address.ipv4_mapped
-        return ipaddress.ip_network((address, 64), strict=False)
-    return address
+    if address.version == 4 or address.ipv4_mapped or address.is_link_local:
+        return None
+    return ipaddress.ip_network((address, 64), strict=False)
 
 
 def _shutdown(sock):
@@ -331,17 +332,18 @@ class Server:
                  fragment=MAX_FRAGMENT):
         self.interface, self.handler = interface, handler
         self.keytab, self.fragment = keytab, fragment
+        self._closed = False
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
         self._sock = socket.create_server(
             (address, port), family=family,
             dualstack_ipv6=address == "::" and socket.has_dualstack_ipv6())
         self.port = self._sock.getsockname()[1]
         self._lock = threading.Lock()
-        self._addresses = collections.Counter()
         self._connections = set()
         threading.Thread(target=self._accept, daemon=True).start()
 
     def close(self):
+        self._closed = True
         self._sock.shutdown(socket.SHUT_RDWR)  # wakes accept()
         self._sock.close()
 
@@ -349,54 +351,65 @@ class Server:
         while True:
             try:
                 sock, address = self._sock.accept()
-            except OSError:
-                return
-            origin = _origin(address[0])
-            with self._lock:
-                anonymous = sum(not c.authenticated for c in self._connections)
-                full = (len(self._connections) >= MAX_CONNECTIONS
-                        or anonymous >= MAX_ANONYMOUS
-                        or self._addresses[origin] >= MAX_PER_ADDRESS)
-                if not full:
-                    connection = _Connection(self, sock)
-                    self._connections.add(connection)
-                    self._addresses[origin] += 1
-            if full:
-                log.warning("too many connections, refused %s", address[0])
-                sock.close()
+            except OSError as e:
+                if self._closed:
+                    return
+                log.warning("cannot accept connections: %s", e)
+                time.sleep(1)  # for example too many open files
                 continue
-            threading.Thread(target=self._serve, args=(sock, connection, origin),
-                             daemon=True).start()
+            connection = None
+            try:
+                connection = _Connection(self, sock, address[0])
+                if self._admit(connection):
+                    threading.Thread(target=self._serve, daemon=True,
+                                     args=(sock, connection)).start()
+                    continue
+                log.warning("too many connections, refused %s", address[0])
+            except (OSError, RuntimeError) as e:
+                log.warning("%s: %s", address[0], e)
+            self._drop(sock, connection)
 
-    def _serve(self, sock, connection, origin):
+    def _admit(self, new):
+        with self._lock:
+            anonymous = [c for c in self._connections if not c.authenticated]
+            if (len(self._connections) >= MAX_CONNECTIONS
+                    or len(anonymous) >= MAX_ANONYMOUS
+                    or sum(c.address == new.address
+                           for c in self._connections) >= MAX_PER_ADDRESS
+                    or new.network and sum(c.network == new.network
+                                           for c in anonymous)
+                    >= MAX_PER_NETWORK):
+                return False
+            self._connections.add(new)
+            return True
+
+    def _drop(self, sock, connection):
+        with self._lock:
+            self._connections.discard(connection)
+        if connection:
+            connection.close()
+        sock.close()
+
+    def _serve(self, sock, connection):
+        def expire():
+            if not connection.authenticated:
+                _shutdown(sock)
+
+        timer = threading.Timer(LOGIN_TIMEOUT, expire)
+        timer.daemon = True
         try:
-            with sock:
-                sock.settimeout(IDLE_TIMEOUT)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-
-                def expire():
-                    if not connection.authenticated:
-                        _shutdown(sock)
-
-                timer = threading.Timer(LOGIN_TIMEOUT, expire)
-                timer.daemon = True
-                timer.start()
-                try:
-                    connection.serve()
-                finally:
-                    timer.cancel()
-                    connection.close()
+            sock.settimeout(IDLE_TIMEOUT)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+            timer.start()
+            connection.serve()
         except (dcerpc.RpcError, OSError) as e:
-            log.info("%s: %s", origin, e)
+            log.info("%s: %s", connection.address, e)
         except Exception:
-            log.exception("%s: connection dropped", origin)
+            log.exception("%s: connection dropped", connection.address)
         finally:
-            with self._lock:
-                self._connections.discard(connection)
-                self._addresses[origin] -= 1
-                if not self._addresses[origin]:
-                    del self._addresses[origin]
+            timer.cancel()
+            self._drop(sock, connection)
 
 
 class EndpointMapper:

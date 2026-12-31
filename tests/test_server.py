@@ -126,16 +126,22 @@ class Limits(unittest.TestCase):
                 with self.assertRaises(dcerpc.RpcError):
                     dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5)
 
-    def test_origin(self):
-        self.assertEqual(rpcserver._origin("fd00::1"),
-                         rpcserver._origin("fd00::ffff:2"))
-        self.assertNotEqual(rpcserver._origin("fd00:0:0:1::1"),
-                            rpcserver._origin("fd00::1"))
-        self.assertEqual(rpcserver._origin("::ffff:192.0.2.1"),
-                         rpcserver._origin("192.0.2.1"))
-        self.assertNotEqual(rpcserver._origin("::ffff:192.0.2.1"),
-                            rpcserver._origin("::ffff:192.0.2.2"))
-        rpcserver._origin("fe80::1%eth0")
+    def test_network(self):
+        self.assertEqual(rpcserver._network("fd00::1"),
+                         rpcserver._network("fd00::ffff:2"))
+        self.assertNotEqual(rpcserver._network("fd00:0:0:1::1"),
+                            rpcserver._network("fd00::1"))
+        for address in ["192.0.2.1", "::ffff:192.0.2.1", "fe80::1%eth0"]:
+            self.assertIsNone(rpcserver._network(address))
+
+    def test_errors_do_not_end_the_server(self):
+        port = self.serve().port
+        with mock.patch.object(rpcserver, "_Connection", side_effect=OSError(24)):
+            with self.assertRaises(dcerpc.RpcError):
+                dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5)
+        with dcerpc.Connection("127.0.0.1", port, self.INTERFACE,
+                               timeout=5) as conn:
+            self.assertEqual(conn.request(0, b"abcd"), b"abcd")
 
     def test_anonymous_connections_are_limited(self):
         with mock.patch.object(rpcserver, "MAX_ANONYMOUS", 1):
