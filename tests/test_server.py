@@ -126,6 +126,24 @@ class Limits(unittest.TestCase):
                 with self.assertRaises(dcerpc.RpcError):
                     dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5)
 
+    def test_origin(self):
+        self.assertEqual(rpcserver._origin("fd00::1"),
+                         rpcserver._origin("fd00::ffff:2"))
+        self.assertNotEqual(rpcserver._origin("fd00:0:0:1::1"),
+                            rpcserver._origin("fd00::1"))
+        self.assertEqual(rpcserver._origin("::ffff:192.0.2.1"),
+                         rpcserver._origin("192.0.2.1"))
+        self.assertNotEqual(rpcserver._origin("::ffff:192.0.2.1"),
+                            rpcserver._origin("::ffff:192.0.2.2"))
+        rpcserver._origin("fe80::1%eth0")
+
+    def test_anonymous_connections_are_limited(self):
+        with mock.patch.object(rpcserver, "MAX_ANONYMOUS", 1):
+            port = self.serve().port
+            with dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5):
+                with self.assertRaises(dcerpc.RpcError):
+                    dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5)
+
     def test_client_that_does_not_read(self):
         with mock.patch.object(rpcserver, "SEND_TIMEOUT", 0.3):
             with dcerpc.Connection("127.0.0.1", self.serve().port,
