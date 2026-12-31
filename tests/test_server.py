@@ -196,6 +196,8 @@ class Source:
         return server.page(self.volume.files.values(), vector, kind, limit)
 
     def open(self, uid):
+        if not self.volume.files[uid].present:
+            return self.volume.files[uid], None
         return self.volume.download(None, self.volume.files[uid])
 
 
@@ -235,6 +237,15 @@ class FrsServer(unittest.TestCase):
             current, chunks = client.download(self.conn, found[uid])
             self.assertEqual(current, found[uid])
             self.assertEqual(b"".join(chunks), self.volume.content[uid])
+
+    def test_deleted_file_is_answered_like_windows_does(self):
+        uid = self.volume.add("file", b"x")
+        self.volume.delete(uid)
+        update = self.volume.files[uid]
+        current, context, data, end = self.connect().initialize_file_transfer(
+            self.conn, update._replace(present=1, gvsn_version=0, name="?"))
+        self.assertEqual((current, data, end), (update, b"", False))
+        self.assertEqual(context, frstrans.NO_CONTEXT)
 
     def test_large_file(self):
         uid = self.volume.add("large", bytes(range(256)) * 4000)
@@ -278,7 +289,7 @@ class FrsServer(unittest.TestCase):
         self.refused(0x2344, client.request_updates, self.conn, folder, [])
         self.refused(0x2344, client.download, self.conn, self.volume.files[uid])
         client.establish_session(self.conn, folder)
-        self.refused(2, client.download, self.conn,
+        self.refused(0x2363, client.download, self.conn,
                      self.volume.files[uid]._replace(uid_version=999))
         self.refused(87, client.raw_get_file_data, b"\0" * 4 + b"x" * 16)
 

@@ -239,6 +239,13 @@ class TwoWay(unittest.TestCase):
         self.assertEqual(set(self.sync()), {
             "renamed", "renamed/new", "renamed/large", "empty", "text"})
 
+    def test_entries_are_deleted_before_their_directory(self):
+        self.fill()
+        shutil.rmtree(self.a.path("dir"))
+        self.a.scanner.scan()
+        found, _, _ = self.a.replica.updates(self.a.replica.version_vector(), 1, 9)
+        self.assertEqual([u.name for u in found], ["large", "dir"])
+
     def test_deep_directories(self):
         self.fill()
         deep = self.a.path(*"d" * 8)

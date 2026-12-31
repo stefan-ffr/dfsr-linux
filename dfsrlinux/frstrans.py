@@ -371,6 +371,8 @@ class FrsTransport:
                 if not data and not end:
                     raise ndr.NdrError("partner makes no progress")
                 yield data
+            if not end:
+                raise ndr.NdrError("partner did not send the whole file")
         finally:
             if context != NO_CONTEXT:
                 self.rdc_close(context)

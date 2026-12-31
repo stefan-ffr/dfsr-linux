@@ -7,7 +7,9 @@ with this interface:
     version_vector()                   [Interval]
     subscribe(callback)                callback() after generation has grown
     updates(vector, kind, limit)       ([Update], status, cursor)
-    open(uid)                          (Update, iterator over the FRSX stream)
+    open(uid)                          (Update, iterator over the FRSX stream),
+                                       (Update, None) for a deleted object,
+                                       KeyError for an unknown one
 """
 
 import collections
@@ -26,6 +28,7 @@ ERROR_OPERATION_ABORTED = 995
 CONNECTION_INVALID, CONTENTSET_NOT_FOUND = 0x2342, 0x2344
 INCOMPATIBLE_VERSION = 0x235A
 ERROR_NO_SYSTEM_RESOURCES = 1450
+OBJECT_NOT_FOUND = 0x2363  # not documented, Windows sends it for unknown UIDs
 MAX_TRANSFERS = 32  # open files per connection
 MAX_ANSWERS = 64    # version vectors that nobody fetched
 
@@ -299,13 +302,19 @@ class Handler:
         except Busy as e:
             log.info("%s", e)
             raise Refused(ERROR_SHARING_VIOLATION) from e
-        except (KeyError, OSError, ValueError, RuntimeError) as e:
+        except KeyError as e:
+            raise Refused(OBJECT_NOT_FOUND) from e
+        except (OSError, ValueError, RuntimeError) as e:
             log.warning("cannot send %s: %s", update.name, e)
             raise Refused(ERROR_FILE_NOT_FOUND) from e
-        transfer = _Transfer(chunks)
         context = b"\0" * 4 + secrets.token_bytes(16)
-        data, end = self._read(transfer, size)
-        if end:
+        if chunks is None:
+            # Like Windows: success, no data, but not the end of a file either.
+            data, end = b"", False
+        else:
+            transfer = _Transfer(chunks)
+            data, end = self._read(transfer, size)
+        if end or chunks is None:
             context = frstrans.NO_CONTEXT
         else:
             with session.lock:

@@ -225,6 +225,7 @@ class ObjectWriter:
         self._stream = None      # name of the open alternate stream
         self._content = b""      # its data
         self._offset = 0
+        self._received = False   # main content
         flags = os.O_CLOEXEC | os.O_NOFOLLOW
         if is_directory:
             self._fd = os.open(path, flags | os.O_RDONLY | os.O_DIRECTORY,
@@ -259,7 +260,9 @@ class ObjectWriter:
         if name is None:
             if self._directory:
                 raise ValueError("directory with file content")
-            self._offset = 0
+            if self._received:
+                raise ValueError("file content was sent twice")
+            self._received = True
             return
         parts = name.split(":")
         if len(parts) != 3 or parts[0] or not parts[1] or parts[2] != "$DATA":
@@ -305,9 +308,16 @@ class ObjectWriter:
         meta = self._meta
         if meta is None:
             raise ValueError("no metadata received")
+        # The hash of the partner can be outdated, so it proves nothing.
         if not self._directory:
+            # A sparse file ends with a block that only has the offset.
+            if self._offset != meta.size:
+                raise ValueError("received %d of %d bytes"
+                                 % (self._offset, meta.size))
             os.ftruncate(self._fd, meta.size)
-        if self._acls and self._descriptor:
+        if self._acls:
+            if not self._descriptor:
+                raise ValueError("no permissions received")
             self._acls.apply("/proc/self/fd/%d" % self._fd, self._descriptor,
                              meta.sd_control)
         attributes = meta.attributes & KEPT_ATTRIBUTES

@@ -262,7 +262,10 @@ class Scanner:
             log.info("changed %s", entry.name)
             changes.append((receiver.mint(old, version, **fields), PRESENT, seen))
         hidden = {e.uid for e in blocked}
-        for uid, record in missing.items():
+        # Entries before their directories: Windows does not delete a directory
+        # with entries it believes to exist.
+        for uid, record in sorted(missing.items(), reverse=True,
+                                  key=lambda item: self._depth(item[0], known)):
             if self._below(uid, hidden, known):
                 continue
             version += 1
@@ -278,6 +281,14 @@ class Scanner:
             log.info("%d objects are looked at later, for example %s",
                      len(unsettled), unsettled[0].name)
         return len(changes)
+
+    @staticmethod
+    def _depth(uid, known):
+        depth = 0
+        while uid in known:
+            uid = known[uid].parent
+            depth += 1
+        return depth
 
     @staticmethod
     def _below(uid, directories, known):

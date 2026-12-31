@@ -42,14 +42,16 @@ class Replica:
                          if record.raw), vector, kind, limit)
 
     def open(self, uid):
-        """Return (Update, compressed chunks). The file is copied first: its
-        hash comes before its content, and it must not change in between."""
+        """See server.py. The file is copied first: its hash comes before its
+        content, and it must not change in between."""
         with self._state() as state:
             record = state.get(uid)
-            if record is None or not record.raw or record.state in (GONE, SKIPPED):
+            if record is None or not record.raw or record.state == SKIPPED:
                 raise KeyError(uid)
             receiver = self._receiver
             update = unpack(record.raw)
+            if record.state == GONE:
+                return update, None
             if uid == receiver.root_uid:
                 fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                              dir_fd=receiver._root_fd)

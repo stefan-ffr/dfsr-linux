@@ -75,7 +75,18 @@ objects compared by SHA-1). This needed two corrections:
   catches up. If one is refused, it drops all of them and starts again.
 - After a rename on Windows the update still has the hash that the Linux server
   announced, but the security descriptor that Windows sends can differ (it removes
-  duplicate ACEs). The hash does not match then. `dfsr-sync` accepts such files.
+  duplicate ACEs). The hash does not match then. `dfsr-sync` accepts such files,
+  but checks that size, content and permissions are complete.
+
+### Deletions
+
+- Tombstones of entries must have lower versions than the one of their directory.
+  Otherwise Windows reports "Live child, known to upstream, under tombstone" and
+  asks for each entry with InitializeFileTransferAsync.
+- The specification lets the server fail that call for deleted files. Windows
+  answers with success instead: its update with `present` 0, no data, an empty
+  context and `isEndOfFile` 0. With an error the client only tries again later
+  and directories stay for minutes. For an unknown UID it returns 0x2363.
 
 After many failures Windows waits several minutes before it connects again.
 

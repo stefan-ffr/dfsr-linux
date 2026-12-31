@@ -513,7 +513,7 @@ class Receiver:
                 # Not an error: Windows keeps the hash of the sender when a file
                 # is only renamed, although it stores permissions differently.
                 # The connection protects the data, parse() its completeness.
-                log.info("%s: hash differs from the announced one", update.name)
+                log.warning("%s: hash differs from the announced one", update.name)
             writer.finish()
             self._written = writer.identity
             if update.is_directory:

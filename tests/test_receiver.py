@@ -205,6 +205,14 @@ class Receive(Base):
         self.assertEqual(self.sync().failed, 0)
         self.assertEqual(self.tree(), {"file": b"content"})
 
+    def test_wrong_size_is_refused(self):
+        for given, real in ((5, 9), (9, 5), (0, 4)):
+            v = self.volume
+            uid = v.add("file", b"x" * given, meta_size=real)
+            self.assertEqual(self.sync().failed, 1)
+            self.assertEqual(self.tree(), {})
+            v.delete(uid)
+
     def test_damaged_transfer_is_not_stored_and_retried(self):
         v = self.volume
         uid = v.add("file", b"content" * 100)
