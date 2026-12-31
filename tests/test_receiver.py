@@ -126,7 +126,51 @@ class Receive(Base):
         self.assertEqual(self.sync().failed, 0)
         self.assertEqual(self.tree(), {"y": b"theirs"})
         kept = os.path.join(self.root, receiver.STAGING, receiver.FOREIGN)
-        self.assertEqual(sorted(os.listdir(kept)), ["1-y", "1-z"])
+        self.assertEqual(sorted(name for _, _, files in os.walk(kept)
+                                for name in files), ["y", "z"])
+
+    def test_foreign_file_with_the_longest_name(self):
+        name = "n" * 255
+        self.volume.add(name, b"theirs")
+        with open(os.path.join(self.root, name), "w") as f:
+            f.write("mine")
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {name: b"theirs"})
+
+    def test_extreme_times_and_invalid_names(self):
+        v = self.volume
+        for number, created in enumerate((0, 2 ** 64 - 1)):
+            v.add("f%d" % number, b"x", created=created)
+            v.add("d%d" % number, created=created)
+        v.add("bad\ud800", b"x")
+        v.add("bad\udc80dir")
+        result = self.sync()
+        self.assertEqual((result.stored, result.skipped, result.failed),
+                         (5, 2, 0))
+        self.assertFalse(any(self.sync()))
+
+    def test_directory_swapped_during_the_download(self):
+        """Metadata must reach the opened directory, not its path."""
+        v = self.volume
+        d = v.add("d")
+        self.sync()
+        place = os.path.join(self.root, "d")
+        original = v.download
+
+        def swap(connection, update):
+            current, chunks = original(connection, update)
+
+            def lazy():
+                yield next(chunks)
+                os.rename(place, place + "-moved")
+                os.mkdir(place)
+                yield from chunks
+            return current, lazy()
+
+        v.download = swap
+        v.change(d)
+        self.sync()
+        self.assertEqual(os.listxattr(place), [])
 
     def test_wrong_hash_is_not_stored_and_retried(self):
         v = self.volume

@@ -1,7 +1,7 @@
 """Write one received file with everything Samba needs to serve it.
 
-All work happens on a path inside the private staging directory; the caller
-renames the finished object into place.
+Everything is applied to the opened object, never to a path: users of the share
+can rename directories at any time.
 """
 
 import errno
@@ -20,7 +20,8 @@ class Unsupported(Exception):
 
 
 def to_ns(filetime):
-    return (filetime - EPOCH) * 100
+    """FILETIME covers a larger range than the signed 64 bits used here."""
+    return max(-2 ** 63, min(2 ** 63 - 1, (filetime - EPOCH) * 100))
 
 
 def dos_attributes(attributes, created):
@@ -60,8 +61,7 @@ class SambaAcls:
 class ObjectWriter:
     """Sink for marshal.parse()."""
 
-    def __init__(self, path, is_directory, acls=None):
-        self.path = path
+    def __init__(self, path, is_directory, acls=None, dir_fd=None):
         self._acls = acls
         self._directory = is_directory
         self._meta = self._descriptor = None
@@ -70,10 +70,11 @@ class ObjectWriter:
         self._offset = 0
         flags = os.O_CLOEXEC | os.O_NOFOLLOW
         if is_directory:
-            self._fd = os.open(path, flags | os.O_RDONLY | os.O_DIRECTORY)
+            self._fd = os.open(path, flags | os.O_RDONLY | os.O_DIRECTORY,
+                               dir_fd=dir_fd)
         else:
             self._fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL,
-                               0o600)
+                               0o600, dir_fd=dir_fd)
 
     def close(self):
         if self._fd is not None:
@@ -150,7 +151,8 @@ class ObjectWriter:
         if not self._directory:
             os.ftruncate(self._fd, meta.size)
         if self._acls and self._descriptor:
-            self._acls.apply(self.path, self._descriptor, meta.sd_control)
+            self._acls.apply("/proc/self/fd/%d" % self._fd, self._descriptor,
+                             meta.sd_control)
         attributes = meta.attributes & KEPT_ATTRIBUTES
         attributes |= DIRECTORY if self._directory else 0
         self._xattr("user.DOSATTRIB", dos_attributes(attributes, meta.created))

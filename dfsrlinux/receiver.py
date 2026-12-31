@@ -15,6 +15,7 @@ import collections
 import logging
 import os
 import sqlite3
+import tempfile
 from uuid import UUID
 
 from . import frstrans, marshal, xpress
@@ -109,9 +110,11 @@ class State:
         return Record(split_key(row[0]), *row[1:])
 
     def put(self, update, state):
+        # Skipped names may be invalid UTF-16, which SQLite cannot store.
+        name = update.name.encode("utf-8", "replace").decode("utf-8")
         self._db.execute(
             "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (key(update.uid), key(update.parent), update.name,
+            (key(update.uid), key(update.parent), name,
              update.is_directory, state,
              key((update.gvsn_db, update.gvsn_version)), order(update)))
 
@@ -214,10 +217,8 @@ class Receiver:
     def _keep_foreign(self, name, parent):
         directory = os.path.join(self.staging, FOREIGN)
         os.makedirs(directory, mode=0o700, exist_ok=True)
-        number = 1
-        while os.path.lexists(os.path.join(directory, "%d-%s" % (number, name))):
-            number += 1
-        target = os.path.join(directory, "%d-%s" % (number, name))
+        # A directory of its own, because a prefix could make the name too long
+        target = os.path.join(tempfile.mkdtemp(dir=directory), name)
         os.rename(name, target, src_dir_fd=parent)
         log.warning("%s was not ours, moved to %s", name, target)
 
@@ -225,19 +226,19 @@ class Receiver:
         if name in ("", ".", "..", STAGING) or "/" in name or "\0" in name:
             raise Unsupported("invalid name")
         try:
-            if len(os.fsencode(name)) > 255:
+            if len(name.encode("utf-8")) > 255:  # strict, unlike os.fsencode
                 raise Unsupported("name longer than 255 bytes")
         except UnicodeEncodeError as e:
             raise Unsupported("name is not valid Unicode") from e
 
-    def _fetch(self, download, update, path):
+    def _fetch(self, download, update, path, dir_fd=None):
         """Write the object to path and verify its hash."""
         current, chunks = download(update)
         writer = None
         try:
             if current.uid != update.uid or not current.present:
                 raise ReceiveError("partner sent another object")
-            writer = ObjectWriter(path, update.is_directory, self.acls)
+            writer = ObjectWriter(path, update.is_directory, self.acls, dir_fd)
             digest = marshal.parse(xpress.expand(chunks), writer)
             if any(current.hash) and digest != current.hash:
                 raise ReceiveError("wrong hash")
@@ -267,8 +268,7 @@ class Receiver:
                         and not os.path.lexists(staged)
                         and self._exists(update.name, parent))
             if in_place and update.is_directory:
-                self._fetch(download, update, os.path.join(
-                    os.readlink("/proc/self/fd/%d" % parent), update.name))
+                self._fetch(download, update, update.name, parent)
                 return
             if update.is_directory and os.path.lexists(staged):
                 self._fetch(download, update, staged)
@@ -374,7 +374,12 @@ class Receiver:
         removed = 0
         for uid, update in dead.items():
             if os.path.lexists(self._staged(uid)):
-                self._remove(uid)
+                try:
+                    self._remove(uid)
+                except OSError as e:
+                    log.error("failed to remove %s: %s", update.name, e)
+                    failed.append(uid)
+                    continue
                 log.info("removed %s", update.name)
                 removed += 1
             self.state.put(update, GONE)
@@ -384,7 +389,11 @@ class Receiver:
             if uid != self.root_uid and (record is None
                                          or record.state != PRESENT):
                 continue
-            fd = self._directory_fd(uid)
+            try:
+                fd = self._directory_fd(uid)
+            except (OSError, ReceiveError) as e:
+                log.warning("times of %s not set: %s", key(uid), e)
+                continue
             try:
                 os.utime(fd, ns=tuple(times))
             finally:
