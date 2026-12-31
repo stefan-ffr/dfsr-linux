@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+# never commit captures or credentials from the lab
+*.pcap
+*.pcapng
+*.keytab
+*.ccache

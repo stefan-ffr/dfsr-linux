@@ -1,0 +1,83 @@
+"""DFS-R configuration objects in Active Directory ([MS-FRS2] 2.3)."""
+
+from collections import namedtuple
+from uuid import UUID
+
+from .directory import DirectoryError, escape_filter
+
+Folder = namedtuple("Folder", "name guid")
+Connection = namedtuple("Connection", "guid enabled")
+Partnership = namedtuple(
+    "Partnership", "group_name group_guid folders inbound outbound")
+
+
+def _guid(entry):
+    value = entry.raw("objectGUID")
+    if value is None or len(value) != 16:
+        raise DirectoryError("%s has no usable objectGUID" % entry.dn)
+    return UUID(bytes_le=value)
+
+
+def _computer_dn(directory, host):
+    short = host.split(".")[0]
+    found = directory.search(
+        directory.base_dn, "sub",
+        "(&(objectClass=computer)(sAMAccountName=%s$))" % escape_filter(short),
+        ["objectClass"])
+    if len(found) != 1:
+        raise DirectoryError("computer account %s$: %d matches"
+                             % (short, len(found)))
+    return found[0].dn
+
+
+def _connections(directory, receiver_dn, sender_dn):
+    """Connection objects sit below the receiving member; fromServer names the
+    sender. Sorted the way DFS-R chooses among duplicates (2.3.9)."""
+    found = []
+    for e in directory.search(receiver_dn, "one",
+                              "(objectClass=msDFSR-Connection)",
+                              ["objectGUID", "fromServer", "msDFSR-Enabled"]):
+        if e.text("fromServer", "").lower() == sender_dn.lower():
+            enabled = e.text("msDFSR-Enabled", "TRUE").upper() != "FALSE"
+            found.append(Connection(_guid(e), enabled))
+    return sorted(found, key=lambda c: str(c.guid))
+
+
+def read_partnership(directory, group_name, own_host, partner_host):
+    """Everything needed to connect own_host to partner_host as a client."""
+    settings = "CN=DFSR-GlobalSettings,CN=System," + directory.base_dn
+    groups = directory.search(
+        settings, "one",
+        "(&(objectClass=msDFSR-ReplicationGroup)(name=%s))"
+        % escape_filter(group_name),
+        ["objectGUID", "name"])
+    if len(groups) != 1:
+        raise DirectoryError("replication group %r: %d matches"
+                             % (group_name, len(groups)))
+    group = groups[0]
+
+    folders = [
+        Folder(e.text("name"), _guid(e)) for e in directory.search(
+            group.dn, "sub", "(objectClass=msDFSR-ContentSet)",
+            ["objectGUID", "name"])]
+
+    members = {}
+    for e in directory.search(group.dn, "sub", "(objectClass=msDFSR-Member)",
+                              ["msDFSR-ComputerReference"]):
+        members[e.text("msDFSR-ComputerReference", "").lower()] = e.dn
+
+    member_dns = []
+    for host in (own_host, partner_host):
+        dn = members.get(_computer_dn(directory, host).lower())
+        if dn is None:
+            raise DirectoryError("%s is not a member of group %r"
+                                 % (host, group_name))
+        member_dns.append(dn)
+    own_dn, partner_dn = member_dns
+
+    return Partnership(
+        group_name=group.text("name"),
+        group_guid=_guid(group),
+        folders=sorted(folders, key=lambda f: f.name.lower()),
+        inbound=_connections(directory, own_dn, partner_dn),
+        outbound=_connections(directory, partner_dn, own_dn))

@@ -1,0 +1,306 @@
+"""Tests against a real Samba AD DC. Run through run.sh, not directly."""
+
+import contextlib
+import io
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import uuid
+
+import ldb
+from samba.auth import system_session
+from samba.credentials import Credentials
+from samba.param import LoadParm
+from samba.samdb import SamDB
+
+from dfsrlinux import adconfig, dcerpc, dfsnd, frstrans, probe
+from dfsrlinux.directory import Directory, credentials, ticket_cache
+from dfsrlinux.namespaces import read_namespace
+from tests.fakes import (EndpointMapper, FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
+
+WORK = os.environ["WORK"]
+DC = "dc1.dfsrlab.test"
+FS1 = "fs1.dfsrlab.test"
+KEYTAB = WORK + "/fs1.keytab"
+PASSWORD = "Lab-Passw0rd!"
+SMB_CONF = WORK + "/dc/etc/smb.conf"
+CCACHE = "FILE:" + WORK + "/admin.ccache"
+LINKS = 1203  # more than the usual LDAP page limit of 1000
+
+
+def provision():
+    # skip_sysvolacl: file ACLs need several UIDs, and SYSVOL is not tested.
+    code = """
+import logging, sys
+from samba.auth import system_session
+from samba.provision import provision
+provision(logging.getLogger("provision"), system_session(),
+    targetdir=sys.argv[1], realm="DFSRLAB.TEST", domain="DFSRLAB",
+    hostname="dc1", hostip="127.0.0.1", adminpass=sys.argv[2],
+    serverrole="active directory domain controller", dns_backend="NONE",
+    skip_sysvolacl=True)
+"""
+    subprocess.run([sys.executable, "-c", code, WORK + "/dc", PASSWORD], check=True,
+                   stdout=subprocess.DEVNULL,
+                   env={**os.environ, "LD_PRELOAD": os.environ["NOCHOWN"]})
+    with open(SMB_CONF) as f:
+        text = "".join(line for line in f if "server services" not in line)
+    with open(SMB_CONF, "w") as f:
+        f.write(text.replace("[global]", "[global]\n"
+                             "\tserver services = rpc, ldap, cldap, kdc\n"
+                             "\tinterfaces = lo\n"
+                             "\tbind interfaces only = yes\n", 1))
+    with open(WORK + "/krb5.conf", "w") as f:
+        f.write("[libdefaults]\ndefault_realm = DFSRLAB.TEST\n"
+                "dns_lookup_kdc = false\ndns_lookup_realm = false\nrdns = false\n"
+                "[realms]\nDFSRLAB.TEST = {\n kdc = 127.0.0.1\n}\n")
+    os.environ["KRB5_CONFIG"] = WORK + "/krb5.conf"
+
+
+def fill():
+    """Create the objects the Windows tools would create. Returns the GUIDs."""
+    lp = LoadParm()
+    lp.load(SMB_CONF)
+    sam = SamDB(url=lp.samdb_url(), session_info=system_session(), lp=lp)
+    base = str(sam.get_default_basedn())
+    ids = {}
+
+    def add(dn, cls, **attrs):
+        msg = {"dn": dn, "objectClass": cls}
+        msg.update({k.replace("_", "-"): v for k, v in attrs.items()})
+        sam.add(msg)
+        guid = sam.search(dn, ldb.SCOPE_BASE, attrs=["objectGUID"])[0]
+        ids[dn] = uuid.UUID(bytes_le=bytes(guid["objectGUID"][0]))
+        return dn
+
+    # Normally registered by samba_spnupdate, which does not run here.
+    dc = ldb.Message(ldb.Dn(sam, "CN=DC1,OU=Domain Controllers," + base))
+    dc["spn"] = ldb.MessageElement("ldap/" + DC, ldb.FLAG_MOD_ADD,
+                                   "servicePrincipalName")
+    sam.modify(dc)
+
+    computers = {}
+    for name in ("fs1", "deb1"):
+        computers[name] = add("CN=%s,CN=Computers,%s" % (name, base), "computer",
+                              sAMAccountName=name.upper() + "$",
+                              userAccountControl="4096",
+                              servicePrincipalName="HOST/%s.dfsrlab.test" % name,
+                              msDS_SupportedEncryptionTypes="24")
+        sam.setpassword("(sAMAccountName=%s$)" % name.upper(), PASSWORD)
+
+    subprocess.run(["samba-tool", "domain", "exportkeytab", KEYTAB,
+                    "--principal=HOST/" + FS1, "-s", SMB_CONF],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    settings = "CN=DFSR-GlobalSettings,CN=System," + base
+    if not sam.search(base, ldb.SCOPE_SUBTREE, "(cn=DFSR-GlobalSettings)"):
+        add(settings, "msDFSR-GlobalSettings")
+    rg = add("CN=rg1," + settings, "msDFSR-ReplicationGroup",
+             msDFSR_ReplicationGroupType="0")
+    content = add("CN=Content," + rg, "msDFSR-Content")
+    folder = add("CN=data," + content, "msDFSR-ContentSet")
+    topology = add("CN=Topology," + rg, "msDFSR-Topology")
+    member = {n: add("CN=%s,%s" % (uuid.uuid4(), topology), "msDFSR-Member",
+                     msDFSR_ComputerReference=computers[n]) for n in computers}
+    inbound = add("CN=%s,%s" % (uuid.uuid4(), member["deb1"]),
+                  "msDFSR-Connection", fromServer=member["fs1"],
+                  msDFSR_Enabled="TRUE")
+    outbound = add("CN=%s,%s" % (uuid.uuid4(), member["fs1"]),
+                   "msDFSR-Connection", fromServer=member["deb1"],
+                   msDFSR_Enabled="TRUE")
+
+    config = "CN=Dfs-Configuration,CN=System," + base
+    if not sam.search(base, ldb.SCOPE_SUBTREE, "(cn=Dfs-Configuration)"):
+        add(config, "dfsConfiguration")
+    add("CN=old," + config, "fTDfs", remoteServerName="*",
+        pKTGuid=uuid.uuid4().bytes_le,
+        pKT=pkt(pkt_element("\\DFSRLAB\\old", [pkt_target("DEB1", "old")], 0x81),
+                pkt_element("\\DFSRLAB\\old\\sub\\link",
+                            [pkt_target("fs1", "one"), pkt_target("fs2", "one")])))
+    anchor = add("CN=new," + config, "msDFS-NamespaceAnchor",
+                 msDFS_SchemaMajorVersion="2")
+    ns_guid = uuid.uuid4().bytes_le
+    common = dict(msDFS_NamespaceIdentityGUIDv2=ns_guid,
+                  msDFS_GenerationGUIDv2=ns_guid,
+                  msDFS_LastModifiedv2="20260101000000.0Z", msDFS_Ttlv2="300")
+    ns = add("CN=new," + anchor, "msDFS-Namespacev2",
+             msDFS_SchemaMajorVersion="2", msDFS_SchemaMinorVersion="0",
+             msDFS_Propertiesv2="State=Okay",
+             msDFS_TargetListv2=target_xml(
+                 ("\\\\deb1.dfsrlab.test\\new", "online", "siteCostNormal", 0)),
+             **common)
+    for i in range(LINKS):
+        add("CN=link-%s,%s" % (uuid.uuid4(), ns), "msDFS-Linkv2",
+            msDFS_LinkIdentityGUIDv2=uuid.uuid4().bytes_le,
+            msDFS_LinkPathv2="dir%d/link%d" % (i % 7, i),
+            msDFS_Propertiesv2="State=Offline" if i == 0 else "State=Okay",
+            msDFS_TargetListv2=target_xml(
+                ("\\\\fs1\\share%d" % i, "online", "siteCostNormal", 0)),
+            **common)
+    return {"group": ids[rg], "folder": ids[folder],
+            "inbound": ids[inbound], "outbound": ids[outbound]}
+
+
+class SambaAD(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        provision()
+        cls.ids = fill()
+        with open(WORK + "/samba.log", "w") as log:
+            cls.dc = subprocess.Popen(
+                ["samba", "-F", "--no-process-group", "--debug-stdout",
+                 "-s", SMB_CONF], stdout=log, stderr=log)
+        cls.addClassCleanup(cls.dc.terminate)
+        deadline = time.time() + 60
+        for port in (88, 389, 135):
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    break
+                except OSError:
+                    if time.time() > deadline or cls.dc.poll() is not None:
+                        with open(WORK + "/samba.log") as f:
+                            print(f.read()[-3000:])
+                        raise
+                    time.sleep(0.3)
+        subprocess.run([shutil.which("kinit") or "kinit.mit", "-c", CCACHE, "Administrator@DFSRLAB.TEST"],
+                       input=PASSWORD + "\n", text=True, check=True,
+                       stdout=subprocess.DEVNULL)
+        cls.lp, cls.creds = credentials(SMB_CONF, CCACHE)
+        cls.directory = Directory(DC, cls.lp, cls.creds)
+
+    def test_partnership(self):
+        p = adconfig.read_partnership(
+            self.directory, "RG1", "deb1.dfsrlab.test", "fs1.dfsrlab.test")
+        self.assertEqual(p.group_guid, self.ids["group"])
+        self.assertEqual(p.folders, [("data", self.ids["folder"])])
+        self.assertEqual(p.inbound, [(self.ids["inbound"], True)])
+        self.assertEqual(p.outbound, [(self.ids["outbound"], True)])
+        with self.assertRaises(adconfig.DirectoryError):
+            adconfig.read_partnership(self.directory, "*", "deb1", "fs1")
+
+    def test_namespaces(self):
+        new = read_namespace(self.directory, "NEW")
+        self.assertEqual((new.version, len(new.links)), (2, LINKS))
+        self.assertEqual(sum(not k.online for k in new.links), 1)
+        old = read_namespace(self.directory, "old")
+        self.assertEqual((old.version, old.links[0].path), (1, "sub/link"))
+
+    def test_dfsnd(self):
+        maps = [(n, "%s/%s" % (WORK, n)) for n in ("new", "old", "missing")]
+        for _, path in maps:
+            os.mkdir(path)
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.assertTrue(dfsnd.sync_once(self.directory, maps[:2], WORK, "deb1"))
+        self.assertFalse(dfsnd.sync_once(self.directory, maps[2:], WORK, "deb1"))
+        self.assertEqual(os.readlink(WORK + "/old/sub/link"),
+                         "msdfs:fs1\\one,fs2\\one")
+        self.assertEqual(os.readlink(WORK + "/new/dir1/link1"),
+                         "msdfs:fs1\\share1")
+        self.assertEqual(sum(len(f) + len(d) for r, d, f in os.walk(WORK + "/new")
+                             if r != WORK + "/new"), LINKS - 1)
+
+    def run_probe(self, *extra):
+        args = ["--dc", DC, "--partner", FS1, "--group", "rg1",
+                "--host", "deb1", "--smb-conf", SMB_CONF, "--timeout", "5"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = probe.main(args + ["--ccache", CCACHE] + list(extra))
+        return code, out.getvalue()
+
+    def serve(self, keytab, handler=None):
+        handler = handler or FrsServer(
+            self.ids["group"], self.ids["inbound"], self.ids["folder"])
+        server = RpcServer(frstrans.INTERFACE, handler, "127.0.0.2",
+                           keytab=keytab)
+        mapper = RpcServer(dcerpc.EPMAPPER,
+                           EndpointMapper(frstrans.INTERFACE, server.port),
+                           "127.0.0.2", 135)
+        self.addCleanup(server.close)
+        self.addCleanup(mapper.close)
+        return server
+
+    def test_probe_without_partner(self):
+        code, out = self.run_probe()
+        self.assertEqual(code, 1)
+        self.assertIn("[ ok ] AD configuration", out)
+        self.assertIn(str(self.ids["inbound"]), out)
+        self.assertIn("[FAIL] RPC bind", out)
+
+    def test_probe_complete(self):
+        server = self.serve(KEYTAB)
+        code, out = self.run_probe()
+        self.assertEqual(code, 0, out)
+        self.assertIn("header signing: yes", out)
+        self.assertIn("folder data", out)
+        self.assertEqual(server.peers, ["Administrator@DFSRLAB.TEST"])
+
+    def test_probe_wrong_direction_is_refused(self):
+        self.serve(KEYTAB)
+        code, out = self.run_probe("--connection", str(self.ids["outbound"]))
+        self.assertEqual(code, 1)
+        self.assertIn("FRS_ERROR_CONNECTION_INVALID", out)
+
+    def test_probe_refuses_unauthenticated_partner(self):
+        self.serve(None)
+        code, out = self.run_probe()
+        self.assertEqual(code, 1)
+        self.assertIn("peer did not authenticate", out)
+
+    def test_tampering_is_detected(self):
+        server = self.serve(KEYTAB)
+        for position in (17, 45, -30, -1):  # header, data, trailer, token
+            with self.subTest(position):
+                conn = frstrans.connect(FS1, CCACHE, timeout=5)._conn
+                original = conn._next
+
+                def tampered(call_id):
+                    pdu = original(call_id)
+                    raw = bytearray(pdu.raw)
+                    raw[position] ^= 1
+                    return dcerpc.Pdu(bytes(raw))
+
+                conn._next = tampered
+                with conn, self.assertRaises(dcerpc.RpcError):
+                    conn.request(0, self.ids["group"].bytes_le
+                                 + self.ids["inbound"].bytes_le)
+        self.assertEqual(len(server.peers), 4)
+
+    def test_ticket_cache_from_samba_credentials(self):
+        """The path used with the machine account, here with a password."""
+        self.serve(KEYTAB)
+        creds = Credentials()
+        creds.guess(self.lp)
+        creds.set_username("DEB1$")
+        creds.set_password(PASSWORD)
+        creds.set_realm("DFSRLAB.TEST")
+        with ticket_cache(self.lp, creds) as ccache:
+            with frstrans.connect(FS1, ccache, timeout=5) as transport:
+                transport.check_connectivity(self.ids["group"],
+                                             self.ids["inbound"])
+
+    def test_real_endpoint_mapper(self):
+        """Samba's own endpoint mapper understands our request."""
+        drsuapi = (uuid.UUID("e3514235-4b06-11d1-ab04-00c04fc2dcd2"), 4)
+        port = dcerpc.resolve_port(DC, drsuapi, timeout=5)
+        with dcerpc.Connection(
+                DC, port, drsuapi,
+                dcerpc.KerberosSecurity.client("host/" + DC, CCACHE)) as conn:
+            self.assertTrue(conn.sign_header)
+            # DsUnbind with an unknown handle: Samba decrypts, dispatches and
+            # answers. A broken token would close the connection instead.
+            try:
+                conn.request(1, b"\0" * 20)
+            except dcerpc.RpcFault as e:
+                self.assertNotEqual(e.status, 5)
+        with self.assertRaisesRegex(dcerpc.RpcError, "not registered"):
+            dcerpc.resolve_port(DC, frstrans.INTERFACE, timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

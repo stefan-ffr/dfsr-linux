@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dfsr-linux"
+description = "DFS-R (MS-FRS2) and domain-based DFS namespaces for Linux/Samba"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+dynamic = ["version"]
+# Samba's Python modules come from the distribution (Debian: python3-samba).
+
+[project.scripts]
+dfsr-probe = "dfsrlinux.probe:main"
+dfsnd = "dfsrlinux.dfsnd:main"
+
+[tool.setuptools]
+packages = ["dfsrlinux"]
+
+[tool.setuptools.dynamic]
+version = { attr = "dfsrlinux.__version__" }
