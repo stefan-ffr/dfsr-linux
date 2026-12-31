@@ -202,6 +202,21 @@ class TwoWay(unittest.TestCase):
         self.assertEqual(fetched, ["both"])
         self.assertEqual(set(self.sync()), {"both", "both/b"})
 
+    def test_local_change_survives_an_update_that_cannot_be_stored(self):
+        for lost in (True, False):
+            self.a.write("file", b"old")
+            self.sync()
+            if lost:
+                self.b.write("file", b"only here")
+            self.a.write("file", b"newer")
+            self.a.scanner.scan()
+            with mock.patch.object(self.b.receiver, "_store",
+                                   side_effect=receiver.Unsupported("test")):
+                self.assertEqual(self.b.fetch_from(self.a).skipped, 1)
+            self.assertEqual(self.b.kept(), [b"only here"])
+            self.assertEqual(self.b.tree(), {})
+            os.remove(self.a.path("file"))
+
     def test_deep_directories(self):
         self.fill()
         deep = self.a.path(*"d" * 8)

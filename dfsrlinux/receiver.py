@@ -574,6 +574,15 @@ class Receiver:
                 os.close(fd)
         self._discard(key(uid))
 
+    def _dispose(self, uid, record):
+        """Remove a staged object, but keep changes nobody else has."""
+        if (record and record.state == PRESENT and not record.directory
+                and self._staged(uid)
+                and self._lost(record, key(uid), self._staging_fd)):
+            self._keep_foreign(key(uid), self._staging_fd)
+        else:
+            self._remove(uid)
+
     def apply(self, updates, download):
         """download(update) returns (current update, compressed chunks)."""
         before = self.state.version
@@ -641,7 +650,7 @@ class Receiver:
                             failed.append(update.uid)
                             continue
                         self._move_away(update.uid, old)
-                    self._remove(update.uid)
+                    self._dispose(update.uid, old)
                     log.warning("skipped %s: %s", update.name, e)
                     self.state.put(update, SKIPPED)
                     skipped += 1
@@ -658,13 +667,8 @@ class Receiver:
                     stored += 1
         for uid, update in dead.items():
             if self._staged(uid):
-                record = self.state.get(uid)
                 try:
-                    if (record and not record.directory and self._lost(
-                            record, name=key(uid), parent=self._staging_fd)):
-                        self._keep_foreign(key(uid), self._staging_fd)
-                    else:
-                        self._remove(uid)
+                    self._dispose(uid, self.state.get(uid))
                 except OSError as e:
                     log.error("failed to remove %s: %s", update.name, e)
                     failed.append(uid)
