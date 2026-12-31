@@ -23,7 +23,8 @@ log = logging.getLogger("dfsr-receive")
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-receive", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--dc", required=True, action="append",
+                   help="domain controller (FQDN), repeat for fallbacks")
     p.add_argument("--partner", required=True, help="DFS-R partner (FQDN)")
     p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
     p.add_argument("--group", required=True, help="replication group")
@@ -73,7 +74,7 @@ def run(args):
     acls = SambaAcls(lp, args.share) if args.share else None
     with ticket_cache(lp, creds, args.ccache) as ccache:
         partnership = adconfig.read_partnership(
-            Directory(args.dc, lp, creds), args.group, args.host, args.partner)
+            Directory.open(args.dc, lp, creds), args.group, args.host, args.partner)
         connection = choose_connection(partnership)
         folder = next((f for f in partnership.folders
                        if f.name.lower() == args.folder.lower()), None)

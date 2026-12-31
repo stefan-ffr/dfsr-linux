@@ -85,6 +85,9 @@ partner before local files are looked at; files that are already there but not o
 the partner are then sent, others with the same name are moved to
 `.dfsr-staging/foreign`. The same happens to the losing side of a conflict.
 
+All commands accept `--dc` more than once and use the first domain controller that
+answers.
+
 `dfsr-admin` sets up the group in AD, with the ticket of a domain administrator:
 
 ```sh

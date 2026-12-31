@@ -97,7 +97,8 @@ def choose_connection(partnership, wanted=None):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-probe", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--dc", required=True, action="append",
+                   help="domain controller (FQDN), repeat for fallbacks")
     p.add_argument("--partner", required=True,
                    help="DFS-R partner, FQDN as in its Kerberos principal")
     p.add_argument("--group", required=True, help="replication group name")
@@ -133,7 +134,7 @@ def main(argv=None):
 def probe(report, args, lp, creds, ccache):
     try:
         partnership = adconfig.read_partnership(
-            Directory(args.dc, lp, creds), args.group, args.host, args.partner)
+            Directory.open(args.dc, lp, creds), args.group, args.host, args.partner)
         connection = choose_connection(partnership, args.connection)
     except (DirectoryError, RuntimeError) as e:
         report.add("AD configuration", False, _describe(e))

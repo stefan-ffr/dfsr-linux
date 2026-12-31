@@ -38,7 +38,8 @@ Config = collections.namedtuple("Config", "group folder inbound partners")
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-sync", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--dc", required=True, action="append",
+                   help="domain controller (FQDN), repeat for fallbacks")
     p.add_argument("--partner", required=True, action="append",
                    help="DFS-R partner (FQDN), can be repeated")
     p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
@@ -93,7 +94,7 @@ class Service:
             realm = lp.get("realm").upper()
             inbound, partners, found = {}, {}, None
             with tickets:
-                directory = Directory(args.dc, lp, creds)
+                directory = Directory.open(args.dc, lp, creds)
                 for host in args.partner:
                     try:
                         found = adconfig.read_partnership(

@@ -93,6 +93,17 @@ class Directory:
             raise DirectoryError("LDAP connection to %s: %s"
                                  % (server, e.args[-1])) from e
 
+    @classmethod
+    def open(cls, servers, lp, creds):
+        """Connect to the first server that answers."""
+        problems = []
+        for server in servers:
+            try:
+                return cls(server, lp, creds)
+            except DirectoryError as e:
+                problems.append(str(e))
+        raise DirectoryError("; ".join(problems))
+
     def search(self, base, scope, expression, attrs):
         """Return all matching entries, or [] if the base does not exist."""
         scopes = {"base": self._ldb.SCOPE_BASE,

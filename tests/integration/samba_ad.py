@@ -19,7 +19,7 @@ from samba.param import LoadParm
 from samba.samdb import SamDB
 
 from dfsrlinux import admin, adconfig, dcerpc, dfsnd, frstrans, probe, rpcserver
-from dfsrlinux.directory import Directory, credentials, ticket_cache
+from dfsrlinux.directory import Directory, DirectoryError, credentials, ticket_cache
 from dfsrlinux.namespaces import read_namespace
 from tests.fakes import (FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
 
@@ -246,6 +246,13 @@ class SambaAD(unittest.TestCase):
                      ["create-group", "Domain System Volume"]):
             self.assertIn("SYSVOL", self.run_admin(*args, code=1))
         self.assertEqual(self.count(everything), before)
+
+    def test_second_domain_controller(self):
+        servers = ["missing.dfsrlab.test", DC]
+        self.assertEqual(Directory.open(servers, self.lp, self.creds).base_dn,
+                         self.directory.base_dn)
+        with self.assertRaisesRegex(DirectoryError, "missing"):
+            Directory.open(servers[:1], self.lp, self.creds)
 
     def test_namespaces(self):
         new = read_namespace(self.directory, "NEW")

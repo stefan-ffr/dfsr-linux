@@ -73,7 +73,8 @@ def sync_once(directory, maps, state_dir, host, dry_run=False):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsnd", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--dc", required=True, action="append",
+                   help="domain controller (FQDN), repeat for fallbacks")
     p.add_argument("--map", required=True, action="append", type=parse_map,
                    metavar="NAMESPACE=DIR", dest="maps")
     p.add_argument("--state-dir", default="/var/lib/dfsnd")
@@ -102,7 +103,7 @@ def main(argv=None):
         # A new connection per run: tickets expire and DCs restart.
         try:
             lp, creds = credentials(args.smb_conf, args.ccache)
-            ok = sync_once(Directory(args.dc, lp, creds), args.maps,
+            ok = sync_once(Directory.open(args.dc, lp, creds), args.maps,
                            args.state_dir, args.host, args.dry_run)
         except (DirectoryError, RuntimeError, OSError) as e:
             log.error("%s; links unchanged", e)

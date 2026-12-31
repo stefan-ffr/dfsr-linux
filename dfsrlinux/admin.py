@@ -314,7 +314,8 @@ def folder_path(text):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-admin", description=__doc__)
-    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--dc", required=True, action="append",
+                   help="domain controller (FQDN), repeat for fallbacks")
     p.add_argument("--ccache", default=os.environ.get("KRB5CCNAME")
                    or "FILE:/tmp/krb5cc_%d" % os.getuid(),
                    help="Kerberos ticket of a domain administrator (kinit)")
@@ -349,7 +350,7 @@ def main(argv=None):
 
     try:
         lp, creds = credentials(args.smb_conf, args.ccache)
-        admin = Admin(WritableDirectory(args.dc, lp, creds))
+        admin = Admin(WritableDirectory.open(args.dc, lp, creds))
         if args.command == "show":
             admin.show(args.group)
         elif args.command == "create-group":
