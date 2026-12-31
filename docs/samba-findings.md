@@ -54,3 +54,11 @@ the same. `dfsrlinux/dcerpc.py` avoids the function.
 UpdateCancel, RawGetFileData, RdcGetSignatures, RdcPushSourceNeeds and
 RdcGetFileData are marked `[todo]`. No service implements it. The AD schema
 contains all msDFSR classes, and the integration tests create them in a Samba AD.
+
+## Reading NT ACLs from Python
+
+`smbd.set_nt_acl()` accepts `/proc/self/fd/<n>`, `smbd.get_nt_acl()` answers
+ENOENT for it (Samba 4.22). It works with a name relative to the working
+directory. `dfsrlinux/filestore.py` therefore calls it in a thread with a working
+directory of its own and checks before and after that the name still stands for
+the opened file.

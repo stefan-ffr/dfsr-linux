@@ -116,6 +116,28 @@ def decompress_fast(data, size):
     return out
 
 
+def compress(chunks):
+    """Generator: raw bytes -> a file transfer, the reverse of expand()."""
+    yield b"FRSX"
+    buffer = bytearray()
+
+    def block(data):
+        packed = data
+        if _samba is not None and len(data) > 512:
+            packed = _samba.huffman_compress(data)
+            if len(packed) >= len(data):
+                packed = data  # equal sizes mean "not compressed"
+        return b"XBLO" + struct.pack("<II", len(packed), len(data)) + packed
+
+    for chunk in chunks:
+        buffer += chunk
+        while len(buffer) >= BLOCK_SIZE:
+            yield block(bytes(buffer[:BLOCK_SIZE]))
+            del buffer[:BLOCK_SIZE]
+    if buffer:
+        yield block(bytes(buffer))
+
+
 def expand(chunks):
     """Generator: raw bytes of a file transfer -> uncompressed blocks."""
     buffer = bytearray()

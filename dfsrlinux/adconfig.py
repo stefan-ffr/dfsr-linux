@@ -18,16 +18,25 @@ def _guid(entry):
     return UUID(bytes_le=value)
 
 
-def _computer_dn(directory, host):
+def _computer(directory, host):
     short = host.split(".")[0]
     found = directory.search(
         directory.base_dn, "sub",
         "(&(objectClass=computer)(sAMAccountName=%s$))" % escape_filter(short),
-        ["objectClass"])
+        ["sAMAccountName"])
     if len(found) != 1:
         raise DirectoryError("computer account %s$: %d matches"
                              % (short, len(found)))
-    return found[0].dn
+    return found[0]
+
+
+def _computer_dn(directory, host):
+    return _computer(directory, host).dn
+
+
+def account(directory, host):
+    """The account name a computer uses in its own domain, like FS1$."""
+    return _computer(directory, host).text("sAMAccountName")
 
 
 def _connections(directory, receiver_dn, sender_dn):

@@ -1,14 +1,16 @@
 """Bring a directory to the state of a partner's replicated folder.
 
-One direction only: the directory belongs to the receiver, local changes to
-replicated files are overwritten. Files it does not know are never deleted;
-if one is in the way, it is moved to <root>/.dfsr-staging/foreign.
+Local changes are only noticed if scanner.py runs as well; otherwise they are
+overwritten. Files that are not known are never deleted. If one is in the way,
+or if a local change loses against the partner's, it is kept in
+<root>/.dfsr-staging/foreign.
 
 Crash safety: an object that has to move or disappear is first renamed to
 <staging>/<uid>. If such an entry exists, it is the object, whatever the
 database says. The new location is recorded before the final rename, so an
-object is always at its recorded place or in staging. The version vector is stored only after everything succeeded, so
-an interrupted run is repeated and skips what is already in place.
+object is always at its recorded place or in staging. The version vector is
+stored only after everything succeeded, so an interrupted run is repeated and
+skips what is already in place.
 """
 
 import collections
@@ -19,10 +21,13 @@ import os
 import secrets
 import sqlite3
 import stat
-from uuid import UUID
+import threading
+import time
+from uuid import UUID, uuid4
 
-from . import frstrans, marshal, xpress
-from .filestore import REPARSE_POINT, ObjectWriter, Unsupported
+from . import frstrans, marshal, ndr, xpress
+from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
+                        metadata_digest, to_filetime)
 
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
@@ -31,7 +36,11 @@ MAX_DEPTH = 1000
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 log = logging.getLogger("dfsr-receive")
-Record = collections.namedtuple("Record", "parent name directory state gvsn order")
+# raw: the FRS_UPDATE. seen: fingerprint of the file as it was replicated.
+Record = collections.namedtuple(
+    "Record", "parent name directory state gvsn order raw seen")
+COLUMNS = "parent, name, directory, state, gvsn, ord, raw, seen"
+FIRST_VERSION = 9  # lower ones are reserved
 Result = collections.namedtuple("Result", "stored removed skipped failed")
 
 
@@ -74,53 +83,198 @@ def split_key(text):
     return UUID(db), int(version)
 
 
+def union(first, second):
+    """All versions that at least one of the vectors contains."""
+    result = []
+    for db, low, high in sorted([*first, *second],
+                                key=lambda e: (e.db.bytes_le, e.low)):
+        if result and result[-1].db == db and low <= result[-1].high:
+            result[-1] = result[-1]._replace(high=max(high, result[-1].high))
+        else:
+            result.append(frstrans.Interval(db, low, high))
+    return result
+
+
+def covers(vector, db, version):
+    return any(e.db == db and e.low < version <= e.high for e in vector)
+
+
+def clean(name):
+    """Skipped names may be invalid UTF-16, which SQLite cannot store."""
+    return name.encode("utf-8", "replace").decode("utf-8")
+
+
+def fold(name):
+    """Windows ignores case when it compares names."""
+    return clean(name).upper()
+
+
+def pack(update):
+    writer = ndr.Writer()
+    update.write(writer)
+    return writer.data()
+
+
+def unpack(raw):
+    return frstrans.Update.read(ndr.Reader(raw))
+
+
+def fingerprint(fd):
+    """Tells whether a file has changed since: "inode size mtime ctime digest".
+    Size and times of a directory follow from its entries and are left out."""
+    info = os.fstat(fd)
+    size, written = info.st_size, info.st_mtime_ns
+    if stat.S_ISDIR(info.st_mode):
+        size = written = 0
+    return "%d %d %d %d %s" % (info.st_ino, size, written, info.st_ctime_ns,
+                               metadata_digest(fd))
+
+
+def same(first, second):
+    """Compare fingerprints. The ctime alone says nothing."""
+    if not first or not second:
+        return False
+    first, second = first.split(), second.split()
+    del first[3], second[3]
+    return first == second
+
+
 class State:
     """What is in the directory, and which versions are known."""
 
     def __init__(self, path):
-        self._db = sqlite3.connect(path, isolation_level=None)
+        self.path = path
+        # Receiver.lock serializes access from different threads.
+        self._db = sqlite3.connect(path, isolation_level=None,
+                                   check_same_thread=False)
         self._db.executescript("""
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             CREATE TABLE IF NOT EXISTS objects (
                 uid TEXT PRIMARY KEY, parent TEXT, name TEXT, directory INT,
-                state INT, gvsn TEXT, ord TEXT);
+                state INT, gvsn TEXT, ord TEXT, raw BLOB, seen TEXT,
+                folded TEXT);
             CREATE TABLE IF NOT EXISTS vector (db TEXT, low TEXT, high TEXT);
             CREATE TABLE IF NOT EXISTS times (
                 uid TEXT PRIMARY KEY, accessed INT, written INT);
             CREATE TABLE IF NOT EXISTS info (name TEXT PRIMARY KEY, value TEXT);
         """)
+        if self._info("format") == "1":
+            # Without the vector everything is listed and filled in again.
+            self._db.executescript("""
+                BEGIN IMMEDIATE;
+                ALTER TABLE objects ADD COLUMN raw BLOB;
+                ALTER TABLE objects ADD COLUMN seen TEXT;
+                ALTER TABLE objects ADD COLUMN folded TEXT;
+                DELETE FROM vector;
+                UPDATE info SET value = '2' WHERE name = 'format';
+                COMMIT;
+            """)
+        self._db.execute("CREATE INDEX IF NOT EXISTS names "
+                         "ON objects (parent, folded)")
 
     def close(self):
         self._db.close()
 
     def bind(self, folder, root):
         """Refuse to use the state with another folder or directory."""
-        wanted = {"folder": str(folder), "root": root, "format": "1"}
+        wanted = {"folder": str(folder), "root": root, "format": "2"}
         have = dict(self._db.execute("SELECT name, value FROM info"))
         if not have:
             self._db.executemany("INSERT INTO info VALUES (?, ?)",
                                  wanted.items())
-        elif have != wanted:
+        elif any(have.get(name) != wanted[name] for name in wanted):
             raise ReceiveError("the state file belongs to folder %s in %s"
                                % (have.get("folder"), have.get("root")))
 
+        if self._info("db") is None:
+            # Every state file is a database of its own: after the loss of a
+            # state no version number is used twice.
+            self._db.execute("INSERT INTO info VALUES ('db', ?)", (str(uuid4()),))
+            self._db.execute("INSERT INTO info VALUES ('version', ?)",
+                             (str(FIRST_VERSION),))
+
+    def _info(self, name):
+        row = self._db.execute("SELECT value FROM info WHERE name = ?",
+                               (name,)).fetchone()
+        return row and row[0]
+
+    @property
+    def db(self):
+        """GUID of the versions that originate here."""
+        return UUID(self._info("db"))
+
+    @property
+    def version(self):
+        """The last version used here."""
+        return int(self._info("version"))
+
+    def everything(self):
+        """The version vector including the versions that originate here."""
+        if self.version == FIRST_VERSION:
+            return self.vector
+        return union(self.vector, [frstrans.Interval(
+            self.db, FIRST_VERSION, self.version)])
+
+    @property
+    def synchronized(self):
+        """Whether one complete run has succeeded."""
+        return bool(self.everything())
+
     def get(self, uid):
-        row = self._db.execute(
-            "SELECT parent, name, directory, state, gvsn, ord FROM objects "
-            "WHERE uid = ?", (key(uid),)).fetchone()
+        row = self._db.execute("SELECT %s FROM objects WHERE uid = ?" % COLUMNS,
+                               (key(uid),)).fetchone()
         if row is None:
             return None
         return Record(split_key(row[0]), *row[1:])
 
+    def objects(self, state=None):
+        """[(uid, Record)]"""
+        rows = self._db.execute(
+            "SELECT uid, %s FROM objects WHERE state = ? OR ? IS NULL" % COLUMNS,
+            (state, state))
+        return [(split_key(uid), Record(split_key(parent), *rest))
+                for uid, parent, *rest in rows]
+
+    def named(self, parent, name):
+        """Present objects with this name: [(uid, Record)]"""
+        rows = self._db.execute(
+            "SELECT uid, %s FROM objects WHERE parent = ? AND folded = ? "
+            "AND state = ?" % COLUMNS, (key(parent), fold(name), PRESENT))
+        return [(split_key(uid), Record(split_key(above), *rest))
+                for uid, above, *rest in rows]
+
+    def children(self, parent):
+        rows = self._db.execute("SELECT uid FROM objects WHERE parent = ? "
+                                "AND state = ?", (key(parent), PRESENT))
+        return [split_key(uid) for uid, in rows]
+
+    def see(self, uid, seen):
+        self._db.execute("UPDATE objects SET seen = ? WHERE uid = ?",
+                         (seen, key(uid)))
+
+    def commit(self, changes, version):
+        """Store local changes, [(Update, state, seen)], in one step."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            for update, state, seen in changes:
+                self.put(update, state)
+                self.see(update.uid, seen)
+            self._db.execute("UPDATE info SET value = ? WHERE name = 'version'",
+                             (str(version),))
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
     def put(self, update, state):
-        # Skipped names may be invalid UTF-16, which SQLite cannot store.
-        name = update.name.encode("utf-8", "replace").decode("utf-8")
         self._db.execute(
-            "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (key(update.uid), key(update.parent), name,
+            "INSERT OR REPLACE INTO objects (uid, parent, name, directory, "
+            "state, gvsn, ord, raw, folded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (key(update.uid), key(update.parent), clean(update.name),
              update.is_directory, state,
-             key((update.gvsn_db, update.gvsn_version)), order(update)))
+             key((update.gvsn_db, update.gvsn_version)), order(update),
+             pack(update), fold(update.name)))
 
     def put_times(self, uid, times):
         self._db.execute("INSERT OR REPLACE INTO times VALUES (?, ?, ?)",
@@ -154,10 +308,18 @@ class Receiver:
         self.state = state
         self.root_uid = (folder, 1)
         self.acls = acls
+        self.lock = threading.RLock()  # for everything that changes something
+        self.changed = lambda: None    # called when partners have to look again
+        self._partner = []             # version vector of the partner
         state.bind(folder, self.root)
         # Users may be able to rename things in root, so both directories are
         # opened once and never looked up by path again.
         self._root_fd = os.open(self.root, DIRECTORY_FLAGS)
+        if state.synchronized and not self._exists(STAGING, self._root_fd):
+            # Otherwise a missing mount would look like deleted files.
+            os.close(self._root_fd)
+            raise ReceiveError("%s is not the directory the state file belongs "
+                               "to: %s is missing" % (root, STAGING))
         self._staging_fd = self._private_directory(STAGING, self._root_fd)
         for name in os.listdir(self._staging_fd):
             if name.endswith(".new"):
@@ -192,7 +354,7 @@ class Receiver:
     def _staged(self, uid):
         return self._exists(key(uid), self._staging_fd)
 
-    def _directory_fd(self, uid, depth=0):
+    def _directory_fd(self, uid, depth=0, state=None):
         """Open a known directory without following symbolic links."""
         if depth > MAX_DEPTH:
             raise ReceiveError("directory cycle")
@@ -200,16 +362,17 @@ class Receiver:
             return os.open(".", DIRECTORY_FLAGS, dir_fd=self._root_fd)
         if self._staged(uid):
             return os.open(key(uid), DIRECTORY_FLAGS, dir_fd=self._staging_fd)
-        record = self.state.get(uid)
+        record = (state or self.state).get(uid)
         if record is None or record.state != PRESENT or not record.directory:
             raise ReceiveError("unknown parent directory")
-        parent = self._directory_fd(record.parent, depth + 1)
+        parent = self._directory_fd(record.parent, depth + 1, state)
         try:
             return os.open(record.name, DIRECTORY_FLAGS, dir_fd=parent)
         finally:
             os.close(parent)
 
-    def _exists(self, name, parent):
+    @staticmethod
+    def _exists(name, parent):
         try:
             os.stat(name, dir_fd=parent, follow_symlinks=False)
             return True
@@ -232,6 +395,70 @@ class Receiver:
                           dst_dir_fd=self._staging_fd)
         finally:
             os.close(parent)
+
+    def _open(self, uid, record, state=None):
+        """Open a known object at its recorded place for reading."""
+        parent = self._directory_fd(record.parent, state=state)
+        try:
+            # O_NONBLOCK: somebody could have put a FIFO there
+            return os.open(record.name, os.O_RDONLY | os.O_NOFOLLOW
+                           | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        finally:
+            os.close(parent)
+
+    def _remember(self, update):
+        """Record the fingerprint of an object that was just installed."""
+        if update.uid == self.root_uid:
+            return
+        try:
+            fd = self._open(update.uid, self.state.get(update.uid))
+        except (OSError, ReceiveError) as e:
+            log.debug("%s: %s", update.name, e)
+            return  # the next scan looks at it
+        try:
+            seen = fingerprint(fd)
+        except OSError:
+            return
+        finally:
+            os.close(fd)
+        written = self._written
+        if (written and not update.is_directory
+                and [int(n) for n in seen.split()[:3]] != written):
+            return  # already changed again
+        self.state.see(update.uid, seen)
+
+    def _lost(self, record, name, parent):
+        """Does the partner not know what is stored locally?"""
+        db, version = split_key(record.gvsn)
+        if db == self.state.db and not covers(self._partner, db, version):
+            return True
+        if not record.seen or record.directory:
+            return False
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_CLOEXEC, dir_fd=parent)
+        except OSError:
+            return False
+        try:
+            return not same(fingerprint(fd), record.seen)
+        finally:
+            os.close(fd)
+
+    def _keep_copy(self, name, parent):
+        """Like _keep_foreign, but the file also stays where it is."""
+        foreign = self._private_directory(FOREIGN, self._staging_fd)
+        try:
+            number = secrets.token_hex(8)
+            place = self._private_directory(number, foreign)
+            try:
+                os.link(name, name, src_dir_fd=parent, dst_dir_fd=place,
+                        follow_symlinks=False)
+            finally:
+                os.close(place)
+        finally:
+            os.close(foreign)
+        log.warning("conflict: %s was replaced, the local version is in %s/%s/%s",
+                    name, STAGING, FOREIGN, number)
 
     def _keep_foreign(self, name, parent):
         foreign = self._private_directory(FOREIGN, self._staging_fd)
@@ -269,6 +496,7 @@ class Receiver:
             if any(current.hash) and digest != current.hash:
                 raise ReceiveError("wrong hash")
             writer.finish()
+            self._written = writer.identity
             if update.is_directory:
                 self.state.put_times(update.uid, writer.times)
         finally:
@@ -304,6 +532,8 @@ class Receiver:
                     os.mkdir(new, 0o700, dir_fd=staging)
                 self._fetch(download, update, new, staging)
                 if in_place:
+                    if self._lost(old, name=update.name, parent=parent):
+                        self._keep_copy(update.name, parent)
                     os.rename(new, update.name, src_dir_fd=staging,
                               dst_dir_fd=parent)
                     os.fsync(parent)
@@ -338,6 +568,7 @@ class Receiver:
 
     def apply(self, updates, download):
         """download(update) returns (current update, compressed chunks)."""
+        before = self.state.version
         latest = {}
         for update in updates:
             old = latest.get(update.uid)
@@ -345,8 +576,18 @@ class Receiver:
                 latest[update.uid] = update
         for uid, update in list(latest.items()):
             record = self.state.get(uid)
+            if (record and record.raw and update.present
+                    and unpack(record.raw).name_conflict):
+                del latest[uid]  # has lost its name for good
+                continue
             if record and record.order >= order(update):
                 staged = self._staged(uid)
+                if (record.order == order(update) and not record.raw
+                        and not staged):  # from a state file of format 1
+                    self.state.put(update, record.state)
+                    if record.state == PRESENT:
+                        self._written = None
+                        self._remember(update)
                 if record.state == GONE or (record.state == PRESENT
                                             and not staged):
                     del latest[uid]
@@ -366,7 +607,7 @@ class Receiver:
                     or (record.parent, record.name) != (update.parent, update.name)):
                 self._move_away(uid, record)
 
-        stored = skipped = 0
+        stored = skipped = removed = 0
         failed = []
         while live:  # parents before children
             ready = [x for x in live.values()
@@ -377,8 +618,12 @@ class Receiver:
                 break
             for update in ready:
                 del live[update.uid]
+                self._written = None
                 try:
                     self._require_parent(update)
+                    if self._name_conflict(update):
+                        removed += 1
+                        continue
                     self._store(download, update)
                 except Unsupported as e:
                     old = self.state.get(update.uid)
@@ -401,12 +646,17 @@ class Receiver:
                     if self._was_skipped(update):
                         self.incomplete = True
                     self.state.put(update, PRESENT)
+                    self._remember(update)
                     stored += 1
-        removed = 0
         for uid, update in dead.items():
             if self._staged(uid):
+                record = self.state.get(uid)
                 try:
-                    self._remove(uid)
+                    if (record and not record.directory and self._lost(
+                            record, name=key(uid), parent=self._staging_fd)):
+                        self._keep_foreign(key(uid), self._staging_fd)
+                    else:
+                        self._remove(uid)
                 except OSError as e:
                     log.error("failed to remove %s: %s", update.name, e)
                     failed.append(uid)
@@ -430,7 +680,72 @@ class Receiver:
             finally:
                 os.close(fd)
         self.state.clear_times()
+        if self.state.version != before:
+            self.changed()
         return Result(stored, removed, skipped, len(failed))
+
+    # --- conflicts ([MS-FRS2] 3.3.4.6.2) ---
+
+    def mint(self, update, version, **fields):
+        """A local change of update."""
+        return update._replace(
+            clock=max(to_filetime(time.time_ns()), update.clock + 1),
+            gvsn_db=self.state.db, gvsn_version=version, **fields)
+
+    def _bury(self, update):
+        """Tell everybody that update has lost its name."""
+        version = self.state.version + 1
+        self.state.commit([(self.mint(update, version, present=0,
+                                      name_conflict=1), GONE, None)], version)
+
+    def _name_conflict(self, update):
+        """Return True if update loses its name to another object."""
+        if update.uid == self.root_uid:
+            return False
+        for uid, record in self.state.named(update.parent, update.name):
+            if uid == update.uid or self._staged(uid) or not record.raw:
+                continue
+            try:
+                parent = self._directory_fd(record.parent)
+            except (OSError, ReceiveError):
+                continue
+            try:
+                if not self._exists(record.name, parent):
+                    continue
+                other = unpack(record.raw)
+                log.warning("conflict: two objects are named %s", update.name)
+                if order(other) > order(update):
+                    if self._staged(update.uid):
+                        self._keep_foreign(key(update.uid), self._staging_fd)
+                    self._bury(update)
+                    return True
+                if other.is_directory and update.is_directory:
+                    self._merge(uid, other, update, record.name, parent)
+                else:
+                    self._keep_foreign(record.name, parent)
+                    self._bury(other)
+            finally:
+                os.close(parent)
+        return False
+
+    def _merge(self, uid, loser, winner, name, parent):
+        """The directory becomes the winner, its entries stay."""
+        if self._staged(winner.uid):  # both exist here
+            self._keep_foreign(key(winner.uid), self._staging_fd)
+        if name != winner.name:
+            os.rename(name, winner.name, src_dir_fd=parent, dst_dir_fd=parent)
+        version = self.state.version
+        changes = [(winner, PRESENT, None)]
+        for child in self.state.children(uid):
+            record = self.state.get(child)
+            version += 1
+            changes.append((self.mint(
+                unpack(record.raw), version, parent_db=winner.uid_db,
+                parent_version=winner.uid_version), PRESENT, record.seen))
+        version += 1
+        changes.append((self.mint(loser, version, present=0, name_conflict=1),
+                        GONE, None))
+        self.state.commit(changes, version)
 
     def _was_skipped(self, update):
         return update.is_directory and update.uid in self._skipped_before
@@ -441,14 +756,23 @@ class Receiver:
         parent = self.state.get(update.parent)
         if parent and parent.state == SKIPPED:
             raise Unsupported("parent directory was skipped")
+        if parent and parent.state == GONE:
+            # Whoever created it moves or deletes it when it learns about that.
+            raise Unsupported("parent directory was deleted")
 
     def synchronize(self, transport, connection):
         """One complete run. Return (Result, generation)."""
         folder = self.root_uid[0]
         generation, vector = transport.version_vector(connection, folder)
-        wanted = subtract(vector, self.state.vector)
+        with self.lock:
+            return self._synchronize(transport, connection, vector), generation
+
+    def _synchronize(self, transport, connection, vector):
+        folder = self.root_uid[0]
+        self._partner = vector
+        wanted = subtract(vector, self.state.everything())
         if not wanted:
-            return Result(0, 0, 0, 0), generation
+            return Result(0, 0, 0, 0)
         result = self.apply(
             transport.updates(connection, folder, wanted),
             lambda update: transport.download(connection, update))
@@ -462,5 +786,6 @@ class Receiver:
                             result.removed + again.removed,
                             again.skipped, result.failed + again.failed)
         if not result.failed:
-            self.state.vector = vector
-        return result, generation
+            self.state.vector = union(self.state.vector, vector)
+            self.changed()
+        return result

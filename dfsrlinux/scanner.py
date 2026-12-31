@@ -1,0 +1,279 @@
+"""Find local changes in a replicated folder and give them versions.
+
+A file is recognized by its inode, so a rename stays a rename. A program that
+saves by writing a new file and renaming it over the old one changes the
+content of the old object.
+"""
+
+import logging
+import os
+import stat
+import time
+
+from . import frstrans
+from .filestore import ObjectReader
+from .receiver import (DIRECTORY_FLAGS, GONE, PRESENT, STAGING, ReceiveError,
+                       fingerprint, fold, same, unpack)
+
+FENCE = 3                  # what Windows uses for ordinary changes
+SETTLE = 2 * 10 ** 9       # leave files alone that were written just now (ns)
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+INVALID = set('<>:"/\\|?*') | {chr(i) for i in range(32)}
+
+log = logging.getLogger("dfsr-scan")
+
+
+class _Entry:
+    __slots__ = ("parent", "name", "info", "uid")
+
+    def __init__(self, parent, name, info):
+        self.parent, self.name, self.info = parent, name, info
+        self.uid = None
+
+    @property
+    def directory(self):
+        return stat.S_ISDIR(self.info.st_mode)
+
+
+class Changed(Exception):
+    """The file is being written at the moment."""
+
+
+def valid_name(name):
+    """Can this name exist on Windows?"""
+    try:
+        size = len(name.encode("utf-16-le"))
+    except UnicodeEncodeError:
+        return False
+    return (size <= 510 and not INVALID.intersection(name)
+            and name[-1] not in " .")
+
+
+class Scanner:
+    def __init__(self, receiver):
+        self._receiver = receiver
+        self._state = receiver.state
+        self._warned = set()
+
+    def _warn(self, name, reason):
+        if (name, reason) not in self._warned:
+            self._warned.add((name, reason))
+            log.warning("not replicated: %s: %s", name, reason)
+
+    # --- what is there ---
+
+    def _list(self, fd, parent, device, entries, blocked):
+        """Collect everything below fd. blocked: directories whose content
+        could not be read; nothing in there counts as deleted."""
+        names = {}
+        for name in sorted(os.listdir(fd)):
+            if parent is None and name == STAGING:
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
+                self._warn(name, "neither a file nor a directory")
+            elif info.st_dev != device:
+                self._warn(name, "on another file system")
+            elif not valid_name(name):
+                self._warn(name, "name is not valid on Windows")
+            elif fold(name) in names:
+                self._warn(name, "differs from %s only in case"
+                           % names[fold(name)])
+            else:
+                names[fold(name)] = name
+                entry = _Entry(parent, name, info)
+                entries.append(entry)
+                if not entry.directory:
+                    continue
+                try:
+                    below = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+                except OSError as e:
+                    log.warning("%s: %s", name, e)
+                    blocked.append(entry)
+                    continue
+                try:
+                    self._list(below, entry, device, entries, blocked)
+                finally:
+                    os.close(below)
+
+    def _open(self, entry):
+        """Open an entry without following symbolic links."""
+        if entry.parent is None:
+            parent = os.dup(self._receiver._root_fd)
+        else:
+            parent = self._open(entry.parent)
+        try:
+            fd = os.open(entry.name, READ_FLAGS, dir_fd=parent)
+        finally:
+            os.close(parent)
+        info = os.fstat(fd)
+        if (info.st_ino, info.st_dev) != (entry.info.st_ino, entry.info.st_dev):
+            os.close(fd)
+            raise Changed()
+        return fd
+
+    # --- which objects are these ---
+
+    def _identify(self, entries, known):
+        """Set entry.uid for everything known. Parents come first."""
+        inodes = {e.info.st_ino for e in entries}
+        by_inode, by_name = {}, {}
+        for uid, record in known.items():
+            if record.seen:
+                by_inode[int(record.seen.split()[0])] = uid
+            by_name[record.parent, fold(record.name)] = uid
+        left = dict(known)
+
+        def claim(entry, uid):
+            record = left.get(uid)
+            if record is None or bool(record.directory) != entry.directory:
+                return False
+            del left[uid]
+            entry.uid = uid
+            return True
+
+        root = self._receiver.root_uid
+        # Unmoved objects first, otherwise a hard link could take their place.
+        for entry in entries:
+            parent = entry.parent.uid if entry.parent else root
+            uid = by_name.get((parent, fold(entry.name)))
+            if uid and by_inode.get(entry.info.st_ino) == uid:
+                claim(entry, uid)
+        for entry in entries:
+            if entry.uid:
+                continue
+            if claim(entry, by_inode.get(entry.info.st_ino)):
+                continue
+            parent = entry.parent.uid if entry.parent else root
+            uid = by_name.get((parent, fold(entry.name)))
+            if uid in left:
+                seen = left[uid].seen
+                if not seen or int(seen.split()[0]) not in inodes:
+                    claim(entry, uid)
+        return left
+
+    # --- what has changed ---
+
+    def _examine(self, entry, old, record):
+        """Return (fields that changed, fingerprint), ({}, None) if none did."""
+        fields = {}
+        info = entry.info
+        parent = entry.parent.uid if entry.parent else self._receiver.root_uid
+        if old is None or (old.parent, old.name) != (parent, entry.name):
+            fields = {"name": entry.name, "parent_db": parent[0],
+                      "parent_version": parent[1]}
+        if record and record.seen:
+            inode, size, written, changed = map(int, record.seen.split()[:4])
+            if (changed == info.st_ctime_ns and inode == info.st_ino and
+                    (entry.directory
+                     or (size, written) == (info.st_size, info.st_mtime_ns))):
+                return fields, record.seen
+        fd = self._open(entry)
+        try:
+            seen = fingerprint(fd)
+            if record and same(seen, record.seen):
+                return fields, seen
+            if (not entry.directory
+                    and abs(time.time_ns() - info.st_mtime_ns) < SETTLE):
+                raise Changed()
+            reader = ObjectReader(fd, self._receiver.acls)
+            for _ in reader.chunks():
+                pass
+            if fingerprint(fd) != seen:
+                raise Changed()
+        finally:
+            os.close(fd)
+        if (old is None or old.hash != reader.hash
+                or old.attributes != reader.attributes):
+            fields.update(hash=reader.hash, attributes=reader.attributes,
+                          similarity=b"\0" * 16)
+            if old is None:
+                fields["created"] = reader.created
+        return fields, seen
+
+    def scan(self):
+        """Return the number of new versions."""
+        with self._receiver.lock:
+            count = self._scan()
+        if count:
+            self._receiver.changed()
+        return count
+
+    def _scan(self):
+        receiver, state = self._receiver, self._state
+        for name in os.listdir(receiver._staging_fd):
+            if name != "foreign":
+                raise ReceiveError("%s/%s is left over, synchronize first"
+                                   % (STAGING, name))
+        if not os.path.samestat(os.stat(receiver.root),
+                                os.fstat(receiver._root_fd)):
+            raise ReceiveError("%s was replaced" % receiver.root)
+        entries, blocked = [], []
+        self._list(receiver._root_fd, None, os.fstat(receiver._root_fd).st_dev,
+                   entries, blocked)
+        known = {}
+        for uid, record in state.objects():
+            if uid == receiver.root_uid or not record.raw:
+                continue
+            if record.state == PRESENT:
+                known[uid] = record
+        version = state.version
+        missing = self._identify(entries, known)
+        changes, unsettled = [], []
+        for entry in entries:
+            parent = entry.parent.uid if entry.parent else receiver.root_uid
+            if parent is None:
+                unsettled.append(entry)
+                continue  # the directory itself is postponed
+            record = known.get(entry.uid)
+            old = unpack(record.raw) if record else None
+            try:
+                fields, seen = self._examine(entry, old, record)
+            except (Changed, FileNotFoundError):
+                unsettled.append(entry)
+                continue
+            except (OSError, RuntimeError) as e:
+                log.warning("%s: %s", entry.name, e)
+                unsettled.append(entry)
+                continue
+            if not fields:
+                if seen != record.seen:
+                    state.see(entry.uid, seen)
+                continue
+            version += 1
+            if old is None:
+                entry.uid = state.db, version
+                old = frstrans.Update(
+                    1, 0, 0, FENCE, 0, 0, receiver.root_uid[0], b"\0" * 20,
+                    b"\0" * 16, *entry.uid, *entry.uid, *parent, "", 0)
+            fields.setdefault("fence", max(old.fence, FENCE))
+            log.info("changed %s", entry.name)
+            changes.append((receiver.mint(old, version, **fields), PRESENT, seen))
+        hidden = {e.uid for e in blocked}
+        for uid, record in missing.items():
+            if self._below(uid, hidden, known):
+                continue
+            version += 1
+            old = unpack(record.raw)
+            log.info("deleted %s", old.name)
+            changes.append((receiver.mint(old, version, present=0,
+                                          fence=max(old.fence, FENCE)),
+                            GONE, None))
+        if changes:
+            state.commit(changes, version)
+        self.unsettled = len(unsettled)
+        if unsettled:
+            log.info("%d objects are looked at later, for example %s",
+                     len(unsettled), unsettled[0].name)
+        return len(changes)
+
+    @staticmethod
+    def _below(uid, directories, known):
+        while uid in known:
+            uid = known[uid].parent
+            if uid in directories:
+                return True
+        return False

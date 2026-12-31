@@ -14,6 +14,7 @@ dynamic = ["version"]
 [project.scripts]
 dfsr-probe = "dfsrlinux.probe:main"
 dfsr-receive = "dfsrlinux.receive:main"
+dfsr-sync = "dfsrlinux.sync:main"
 dfsnd = "dfsrlinux.dfsnd:main"
 
 [tool.setuptools]

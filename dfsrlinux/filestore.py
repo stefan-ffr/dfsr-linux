@@ -1,12 +1,18 @@
-"""Write one received file with everything Samba needs to serve it.
+"""Read and write one file with everything Samba needs to serve it.
 
 Everything is applied to the opened object, never to a path: users of the share
 can rename directories at any time.
 """
 
+import concurrent.futures
+import ctypes
 import errno
+import hashlib
 import os
+import stat
 import struct
+
+from . import marshal
 
 DIRECTORY, SPARSE, REPARSE_POINT = 0x10, 0x200, 0x400
 # readonly, hidden, system, archive, not content indexed
@@ -29,8 +35,20 @@ def dos_attributes(attributes, created):
     return struct.pack("<2xHIIIQ", 5, 5, 0x11, attributes, created)
 
 
+def _own_working_directory():
+    """From now on chdir() affects the calling thread only."""
+    clone_fs = 0x200
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(clone_fs):
+        raise OSError(ctypes.get_errno(), "unshare")
+
+
 class SambaAcls:
-    """Sets NT ACLs through the VFS modules of a configured share."""
+    """Reads and sets NT ACLs through the VFS modules of a configured share.
+
+    All calls run in one thread: Samba's functions are not made for several,
+    and reading needs a working directory of its own.
+    """
 
     def __init__(self, lp, share):
         from samba.auth_util import system_session_unix
@@ -41,8 +59,13 @@ class SambaAcls:
         s3param.get_context().load(lp.configfile)
         self._share = share
         self._session = system_session_unix()
+        self._thread = concurrent.futures.ThreadPoolExecutor(
+            1, "acl", _own_working_directory)
 
     def apply(self, path, descriptor, control):
+        self._thread.submit(self._apply, path, descriptor, control).result()
+
+    def _apply(self, path, descriptor, control):
         from samba.dcerpc import security
         from samba.ndr import ndr_unpack
         from samba.samba3 import smbd
@@ -56,6 +79,140 @@ class SambaAcls:
             sd.type &= ~(security.SEC_DESC_SACL_PRESENT
                          | security.SEC_DESC_SACL_AUTO_INHERITED)
         smbd.set_nt_acl(path, info, sd, self._session, service=self._share)
+
+
+    def read(self, fd):
+        """Return (self-relative descriptor, control bits)."""
+        return self._thread.submit(self._read, fd).result()
+
+    def _read(self, fd):
+        # Samba does not read through /proc/self/fd, only by name. Make sure
+        # that the name stands for the opened file.
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            os.fchdir(fd)
+            name = "."
+        else:
+            directory, name = os.path.split(os.readlink("/proc/self/fd/%d" % fd))
+            os.chdir(directory)
+
+        def check():
+            if not os.path.samestat(os.stat(name, follow_symlinks=False), info):
+                raise FileNotFoundError(errno.ENOENT, "file was moved", name)
+
+        try:
+            check()
+            result = self._read_name(name)
+            check()
+            return result
+        except FileNotFoundError:
+            check()  # raises again if the file is really gone
+            raise RuntimeError("Samba cannot read the ACL of %s" % name) from None
+        finally:
+            os.chdir("/")
+
+    def _read_name(self, name):
+        from samba.dcerpc import security
+        from samba.ndr import ndr_pack
+        from samba.samba3 import smbd
+        sd = smbd.get_nt_acl(
+            name, security.SECINFO_OWNER | security.SECINFO_GROUP
+            | security.SECINFO_DACL | security.SECINFO_SACL,
+            self._session, service=self._share)
+        sd.type |= SELF_RELATIVE
+        return ndr_pack(sd), sd.type
+
+
+def to_filetime(ns):
+    return max(0, ns // 100 + EPOCH)
+
+
+def read_dos_attributes(fd):
+    """(attributes, creation time or None) from user.DOSATTRIB."""
+    try:
+        data = os.getxattr(fd, "user.DOSATTRIB")
+    except OSError:
+        return 0, None
+    if len(data) >= 28:
+        version, _, valid, attributes = struct.unpack_from("<2xHIII", data)
+        offset = {4: 24, 5: 16}.get(version)
+        if offset and len(data) >= offset + 8:
+            created, = struct.unpack_from("<Q", data, offset)
+            return (attributes if valid & 1 else 0,
+                    created if valid & 0x10 and created else None)
+    return 0, None
+
+
+def metadata_digest(fd):
+    """Changes with permissions, attributes and alternate data streams."""
+    info = os.fstat(fd)
+    digest = hashlib.sha1(b"%o %d %d" % (info.st_mode, info.st_uid, info.st_gid))
+    for name in sorted(os.listxattr(fd)):
+        if name == "security.selinux":
+            continue
+        try:
+            value = os.getxattr(fd, name)
+        except OSError as e:
+            if e.errno != errno.ENODATA:
+                raise
+            continue
+        digest.update(b"\0%s\0%d\0" % (os.fsencode(name), len(value)) + value)
+    return digest.hexdigest()
+
+
+class ObjectReader:
+    """One local file or directory as DFS-R transfers it."""
+
+    def __init__(self, fd, acls=None):
+        self._fd, self._acls = fd, acls
+        info = os.fstat(fd)
+        self._info = info
+        self._directory = stat.S_ISDIR(info.st_mode)
+        attributes, created = read_dos_attributes(fd)
+        attributes &= KEPT_ATTRIBUTES
+        if self._directory:
+            attributes |= DIRECTORY
+        self.attributes = attributes or 0x80  # FILE_ATTRIBUTE_NORMAL
+        self.created = created or to_filetime(min(info.st_mtime_ns,
+                                                  info.st_ctime_ns))
+        self._digest = hashlib.sha1()
+
+    @property
+    def hash(self):
+        """Valid after chunks() has ended."""
+        return self._digest.digest()
+
+    def chunks(self):
+        """The marshaled file. fd has to be opened for reading."""
+        descriptor, control = b"", SELF_RELATIVE
+        if self._acls:
+            descriptor, control = self._acls.read(self._fd)
+        info = self._info
+        self._digest = hashlib.sha1()
+        size = 0 if self._directory else info.st_size
+        meta = marshal.Metadata(
+            self.created, to_filetime(info.st_atime_ns),
+            to_filetime(info.st_mtime_ns), to_filetime(info.st_ctime_ns),
+            self.attributes, control, size)
+        return marshal.build(meta, descriptor, self._streams(size), self._digest)
+
+    def _streams(self, size):
+        if size:
+            yield None, size, self._content(size)
+        for name in sorted(os.listxattr(self._fd)):
+            if name.startswith("user.DosStream.") and name.endswith(":$DATA"):
+                # vfs_streams_xattr stores a trailing NUL
+                data = os.getxattr(self._fd, name)[:-1]
+                yield ":" + name[len("user.DosStream."):], len(data), [data]
+
+    def _content(self, size):
+        offset = 0
+        while offset < size:
+            data = os.pread(self._fd, min(1 << 20, size - offset), offset)
+            if not data:
+                return
+            offset += len(data)
+            yield data
 
 
 class ObjectWriter:
@@ -158,6 +315,12 @@ class ObjectWriter:
         self._xattr("user.DOSATTRIB", dos_attributes(attributes, meta.created))
         os.utime(self._fd, ns=self.times)
         os.fsync(self._fd)
+
+    @property
+    def identity(self):
+        """Inode, size and modification time."""
+        info = os.fstat(self._fd)
+        return [info.st_ino, info.st_size, info.st_mtime_ns]
 
     @property
     def times(self):

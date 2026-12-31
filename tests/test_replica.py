@@ -1,0 +1,232 @@
+"""Two directories that replicate through the real server and client code."""
+
+import logging
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+from uuid import uuid4
+
+from dfsrlinux import (dcerpc, frstrans, receiver, replica, rpcserver, scanner,
+                       server)
+
+
+class Member:
+    def __init__(self, base, name, folder, group):
+        self.root = os.path.join(base, name)
+        os.mkdir(self.root)
+        self.folder = folder
+        self.state = receiver.State(os.path.join(base, name + ".db"))
+        self.receiver = receiver.Receiver(self.root, self.state, folder)
+        self.scanner = scanner.Scanner(self.receiver)
+        self.replica = replica.Replica(self.receiver)
+        self.connection = uuid4()
+        self.group = group
+        self.handler = server.Handler({self.connection: (group, "")},
+                                      {folder: (group, self.replica)})
+        self.server = rpcserver.Server(frstrans.INTERFACE, self.handler,
+                                       "127.0.0.1")
+
+    def close(self):
+        self.server.close()
+        self.receiver.close()
+        self.state.close()
+
+    def fetch_from(self, other):
+        with frstrans.FrsTransport(dcerpc.Connection(
+                "127.0.0.1", other.server.port, frstrans.INTERFACE,
+                timeout=10)) as transport:
+            transport.establish_connection(other.group, other.connection)
+            transport.establish_session(other.connection, self.folder)
+            return self.receiver.synchronize(transport, other.connection)[0]
+
+    def path(self, *parts):
+        return os.path.join(self.root, *parts)
+
+    def write(self, name, content):
+        with open(self.path(name), "wb") as f:
+            f.write(content)
+
+    def tree(self):
+        found = {}
+        for base, dirs, files in os.walk(self.root):
+            if receiver.STAGING in dirs:
+                dirs.remove(receiver.STAGING)
+            for name in dirs:
+                found[os.path.relpath(os.path.join(base, name), self.root)] = None
+            for name in files:
+                with open(os.path.join(base, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(base, name),
+                                          self.root)] = f.read()
+        return found
+
+    def kept(self):
+        """Contents of the files that lost a conflict."""
+        found = []
+        for base, _, files in os.walk(self.path(receiver.STAGING)):
+            for name in files:
+                with open(os.path.join(base, name), "rb") as f:
+                    found.append(f.read())
+        return found
+
+
+class TwoWay(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        patch = mock.patch.object(scanner, "SETTLE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        folder, group = uuid4(), uuid4()
+        self.a = Member(base, "a", folder, group)
+        self.addCleanup(self.a.close)
+        self.b = Member(base, "b", folder, group)
+        self.addCleanup(self.b.close)
+
+    def sync(self, rounds=4):
+        for _ in range(rounds):
+            changes = [m.scanner.scan() for m in (self.a, self.b)]
+            results = [self.a.fetch_from(self.b), self.b.fetch_from(self.a)]
+            self.assertEqual([r.failed for r in results], [0, 0])
+        self.assertEqual(changes, [0, 0])
+        self.assertFalse(any(any(r) for r in results), results)
+        self.assertEqual(self.a.tree(), self.b.tree())
+        self.assertEqual({u: r.order for u, r in self.a.state.objects()},
+                         {u: r.order for u, r in self.b.state.objects()})
+        return self.a.tree()
+
+    def fill(self):
+        os.mkdir(self.a.path("dir"))
+        self.a.write("dir/large", os.urandom(1000000))
+        self.a.write("empty", b"")
+        self.b.write("text", b"text " * 5000)
+        os.setxattr(self.b.path("text"), "user.DosStream.more:$DATA", b"stream\0")
+        self.assertEqual(set(self.sync()), {"dir", "dir/large", "empty", "text"})
+
+    def test_both_directions(self):
+        self.fill()
+        self.assertEqual(os.getxattr(self.a.path("text"),
+                                     "user.DosStream.more:$DATA"), b"stream\0")
+
+    def test_changes(self):
+        self.fill()
+        self.a.write("text", b"new")
+        os.rename(self.b.path("dir"), self.b.path("moved"))
+        os.remove(self.b.path("empty"))
+        self.b.write("moved/other", b"1")
+        tree = self.sync()
+        self.assertEqual(set(tree), {"moved", "moved/large", "moved/other", "text"})
+        self.assertEqual(tree["text"], b"new")
+        self.assertEqual(self.a.kept() + self.b.kept(), [])
+        shutil.rmtree(self.a.path("moved"))
+        self.assertEqual(set(self.sync()), {"text"})
+        self.assertEqual(self.a.kept() + self.b.kept(), [])
+
+    def test_rename_transfers_versions_not_identity(self):
+        self.fill()
+        before = {r.name: u for u, r in self.a.state.objects()}
+        os.rename(self.a.path("text"), self.a.path("renamed"))
+        os.rename(self.a.path("empty"), self.a.path("text"))
+        self.a.write("dir/new", b"saved by replacing")
+        os.rename(self.a.path("dir/new"), self.a.path("dir/large"))
+        self.sync()
+        after = {r.name: u for u, r in self.b.state.objects(receiver.PRESENT)}
+        self.assertEqual(after["renamed"], before["text"])
+        self.assertEqual(after["text"], before["empty"])
+        self.assertEqual(after["large"], before["large"])
+
+    def test_same_file_changed_on_both_sides(self):
+        self.fill()
+        self.a.write("text", b"from a")
+        self.b.write("text", b"from b")
+        self.assertEqual(self.sync()["text"], b"from b")  # scanned later
+        self.assertEqual(self.a.kept(), [b"from a"])
+        self.assertEqual(self.b.kept(), [])
+
+    def test_change_that_was_not_scanned_yet_is_kept(self):
+        self.fill()
+        self.a.write("text", b"from a")
+        self.a.scanner.scan()
+        self.b.write("text", b"from b")
+        self.b.fetch_from(self.a)
+        self.assertEqual(self.sync()["text"], b"from a")
+        self.assertEqual(self.b.kept(), [b"from b"])
+
+    def test_same_name_created_on_both_sides(self):
+        self.fill()
+        self.a.write("New", b"from a")
+        self.b.write("new", b"from b")
+        tree = self.sync()
+        self.assertEqual(len(tree), 5)
+        self.assertEqual(sorted(self.a.kept() + self.b.kept()
+                                + [tree.get("New") or tree.get("new")]),
+                         [b"from a", b"from b"])
+
+    def test_same_directory_created_on_both_sides(self):
+        self.fill()
+        for member, name in ((self.a, "a"), (self.b, "b")):
+            os.makedirs(member.path("both/below"))
+            member.write("both/" + name, name.encode())
+            member.write("both/below/" + name, name.encode())
+        self.assertEqual(
+            {n for n in self.sync(6) if n.startswith("both")},
+            {"both", "both/a", "both/b", "both/below", "both/below/a",
+             "both/below/b"})
+
+    def test_deleted_here_filled_there(self):
+        self.fill()
+        shutil.rmtree(self.a.path("dir"))
+        self.b.write("dir/new", b"new")
+        self.sync()
+        self.assertIn(b"new", self.b.kept() + list(self.b.tree().values()))
+
+    def test_nothing_happens_without_changes(self):
+        self.fill()
+        version = self.a.state.version
+        os.utime(self.a.path("text"))
+        os.chmod(self.a.path("dir"), os.stat(self.a.path("dir")).st_mode)
+        self.sync(1)
+        self.assertEqual(self.a.state.version, version)
+
+    def test_not_replicated(self):
+        self.fill()
+        os.symlink("text", self.a.path("link"))
+        os.mkfifo(self.a.path("fifo"))
+        self.a.write("a:b", b"")
+        self.a.write("TEXT2", b"1")
+        self.a.write("text2", b"2")
+        self.assertEqual(self.a.scanner.scan(), 1)
+        self.b.fetch_from(self.a)
+        self.assertEqual(self.b.tree()["TEXT2"], b"1")
+        self.assertEqual(len(self.b.tree()), 5)
+
+    def test_missing_mount_deletes_nothing(self):
+        self.fill()
+        self.a.receiver.close()
+        os.rename(self.a.root, self.a.root + ".away")
+        os.mkdir(self.a.root)
+        with self.assertRaises(receiver.ReceiveError):
+            receiver.Receiver(self.a.root, self.a.state, self.a.folder)
+        os.rmdir(self.a.root)
+        os.rename(self.a.root + ".away", self.a.root)
+        self.a.receiver = receiver.Receiver(self.a.root, self.a.state,
+                                            self.a.folder)
+
+    def test_file_that_changes_is_postponed(self):
+        self.fill()
+        with mock.patch.object(scanner, "SETTLE", 10 ** 12):
+            self.a.write("text", b"half")
+            self.a.write("new", b"half")
+            self.assertEqual(self.a.scanner.scan(), 0)
+            self.assertEqual(self.a.scanner.unsettled, 2)
+        uid = self.a.state.named((self.a.folder, 1), "text")[0][0]
+        with self.assertRaises(server.Busy):
+            self.a.replica.open(uid)
+        self.assertEqual(self.a.scanner.scan(), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

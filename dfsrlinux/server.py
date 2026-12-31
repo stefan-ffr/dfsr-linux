@@ -20,6 +20,7 @@ from . import dcerpc, frstrans, ndr
 from .rpcserver import FAULT_OP_RANGE
 
 ERROR_FILE_NOT_FOUND = 2
+ERROR_SHARING_VIOLATION = 32
 ERROR_INVALID_PARAMETER = 87
 ERROR_OPERATION_ABORTED = 995
 CONNECTION_INVALID, CONTENTSET_NOT_FOUND = 0x2342, 0x2344
@@ -29,6 +30,10 @@ MAX_TRANSFERS = 32  # open files per connection
 MAX_ANSWERS = 64    # version vectors that nobody fetched
 
 log = logging.getLogger("dfsr-server")
+
+
+class Busy(Exception):
+    """The file is being changed; the partner should try again."""
 
 
 class Refused(Exception):
@@ -291,7 +296,10 @@ class Handler:
             raise ndr.NdrError("buffer too large")
         try:
             current, chunks = source.open(update.uid)
-        except (KeyError, OSError) as e:
+        except Busy as e:
+            log.info("%s", e)
+            raise Refused(ERROR_SHARING_VIOLATION) from e
+        except (KeyError, OSError, ValueError, RuntimeError) as e:
             log.warning("cannot send %s: %s", update.name, e)
             raise Refused(ERROR_FILE_NOT_FOUND) from e
         transfer = _Transfer(chunks)

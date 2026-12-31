@@ -138,3 +138,34 @@ def _backup(source, sink, digest):
             if wanted:
                 sink.data(data)
             size -= len(data)
+
+
+def build(meta, descriptor, streams, digest):
+    """Generator, the reverse of parse(); updates the SHA-1 object digest.
+
+    streams: iterable of (name, size, chunks), name None for the main content.
+    """
+    data = struct.pack("<I4x4QI4xH6xQ8x", 3, meta.created, meta.accessed,
+                       meta.written, meta.changed, meta.attributes,
+                       meta.sd_control, meta.size)
+    yield struct.pack("<III", META_DATA, len(data), END_OF_STREAM) + data
+    if descriptor:
+        digest.update(descriptor)
+        yield (struct.pack("<III", SECURITY, len(descriptor), END_OF_STREAM)
+               + descriptor)
+    started = False
+    for name, size, chunks in streams:
+        if not started:
+            yield struct.pack("<III", FLAT, 0, 0)
+            started = True
+        raw = (name or "").encode("utf-16-le", "surrogatepass")
+        head = struct.pack("<IIQI", BACKUP_DATA if name is None
+                           else BACKUP_ALTERNATE_DATA, 0, size, len(raw)) + raw
+        digest.update(head)
+        yield head
+        for chunk in chunks:
+            size -= len(chunk)
+            digest.update(chunk)
+            yield chunk
+        if size:
+            raise MarshalError("file changed while it was read")

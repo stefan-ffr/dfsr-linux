@@ -56,6 +56,14 @@ Debian 13 host joined with Samba 4.22.11.
   announce versions that its receiving side does not have, and both sides need
   one common state.
 
+- Windows gives new and changed files the fence 3. Files from the initial
+  synchronization of a second Windows server had 2.
+- Create, change, rename, move and delete arrived within one scan interval plus a
+  few seconds. When the same directory was created on both sides, both sides
+  ended with one directory that has the files of both. When the same file was
+  changed on both sides, both kept the version that is higher in the order of
+  [MS-FRS2] 3.3.4.6.2.
+
 ## DFS namespaces
 
 - `dfsnd` reads both formats (`DomainV2`, `DomainV1`) as written by Windows.
