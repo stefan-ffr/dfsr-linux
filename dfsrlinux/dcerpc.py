@@ -13,6 +13,8 @@ import socket
 import struct
 from uuid import UUID
 
+from . import spnego
+
 NDR32 = (UUID("8a885d04-1ceb-11c9-9fe8-08002b104860"), 2)
 EPMAPPER = (UUID("e1af8308-5d1f-11c9-91a4-08002b14a0fa"), 3)
 EPMAPPER_PORT = 135
@@ -20,7 +22,7 @@ EPMAPPER_PORT = 135
 REQUEST, RESPONSE, FAULT, BIND, BIND_ACK, BIND_NAK, AUTH3 = 0, 2, 3, 11, 12, 13, 16
 FIRST, LAST, HEADER_SIGN, OBJECT = 0x01, 0x02, 0x04, 0x80
 
-AUTH_KRB5 = 16
+AUTH_SPNEGO, AUTH_KRB5 = 9, 16
 AUTH_PRIVACY = 6
 AUTH_CONTEXT = 1
 
@@ -118,8 +120,10 @@ class KerberosSecurity:
     """
 
     def __init__(self, context):
-        self._ctx = context
+        self._ctx = self._stepper = context
         self.sign_header = False
+        self.auth_type = AUTH_KRB5
+        self.auth_context = AUTH_CONTEXT
 
     @classmethod
     def client(cls, principal, ccache):
@@ -134,17 +138,22 @@ class KerberosSecurity:
                    | flags.replay_detection | flags.out_of_sequence_detection)))
 
     @classmethod
-    def server(cls, keytab):
+    def server(cls, keytab, auth_type=AUTH_KRB5):
         import gssapi
-        return cls(gssapi.SecurityContext(
-            creds=gssapi.Credentials(usage="accept", store={"keytab": keytab}),
+        self = cls(gssapi.SecurityContext(
+            creds=gssapi.Credentials(usage="accept", store={"keytab": keytab},
+                                     mechs=[gssapi.MechType.kerberos]),
             usage="accept"))
+        self.auth_type = auth_type
+        if auth_type == AUTH_SPNEGO:
+            self._stepper = spnego.Acceptor(self._ctx)
+        return self
 
     def step(self, token=None):
         import gssapi
         try:
-            return self._ctx.step(token) or b""
-        except gssapi.exceptions.GSSError as e:
+            return self._stepper.step(token) or b""
+        except (gssapi.exceptions.GSSError, spnego.SpnegoError) as e:
             raise RpcError("Kerberos: %s" % e) from e
 
     def check_established(self):
@@ -154,6 +163,10 @@ class KerberosSecurity:
         if not self._ctx.complete or self._ctx.actual_flags & needed != needed:
             raise RpcError("Kerberos: no mutually authenticated, "
                            "encrypted context")
+
+    @property
+    def complete(self):
+        return self._ctx.complete
 
     @property
     def peer(self):
@@ -195,14 +208,15 @@ class KerberosSecurity:
         return iov[index].value
 
 
-def security_trailer(padding=0):
-    return struct.pack("<BBBBI", AUTH_KRB5, AUTH_PRIVACY, padding, 0,
-                       AUTH_CONTEXT)
+def security_trailer(security, padding=0):
+    return struct.pack("<BBBBI", security.auth_type, AUTH_PRIVACY, padding, 0,
+                       security.auth_context)
 
 
-def check_trailer(pdu):
+def check_trailer(security, pdu):
     kind, level, padding, context = pdu.trailer
-    if (kind, level, context) != (AUTH_KRB5, AUTH_PRIVACY, AUTH_CONTEXT):
+    if (kind, level, context) != (security.auth_type, AUTH_PRIVACY,
+                                  security.auth_context):
         raise RpcError("peer changed the authentication type or level")
     return padding
 
@@ -212,7 +226,7 @@ def seal_pdu(security, kind, flags, call_id, fixed, stub):
     if security is None:
         return build_pdu(kind, flags, call_id, fixed + stub)
     data = pad(stub, 16)
-    trailer = security_trailer(len(data) - len(stub))
+    trailer = security_trailer(security, len(data) - len(stub))
     size = security.token_length(len(data))
     pdu = build_pdu(kind, flags, call_id, fixed + data + trailer + b"\0" * size,
                     size)
@@ -230,7 +244,7 @@ def open_pdu(security, pdu, offset):
     end = len(pdu.raw) - pdu.auth_length - 8
     if not pdu.auth_length or end < offset:
         raise RpcError("peer sent an unprotected message")
-    padding = check_trailer(pdu)
+    padding = check_trailer(security, pdu)
     data = security.unseal(pdu.raw[:offset], pdu.raw[offset:end],
                            pdu.raw[end:end + 8], pdu.token)
     if padding > len(data):
@@ -304,7 +318,7 @@ class Connection:
         flags, token = FIRST | LAST, b""
         if self._security:
             token = self._security.step()
-            body = pad(body, 4) + security_trailer() + token
+            body = pad(body, 4) + security_trailer(self._security) + token
             flags |= HEADER_SIGN
         ack = self._exchange(build_pdu(BIND, flags, self._call_id, body,
                                        len(token)))
@@ -327,12 +341,12 @@ class Connection:
         if self._security:
             if not ack.auth_length:
                 raise RpcError("peer did not authenticate")
-            check_trailer(ack)
+            check_trailer(self._security, ack)
             token = self._security.step(ack.token)
             self._security.check_established()
             self._security.sign_header = bool(ack.flags & HEADER_SIGN)
             if token:
-                body = b"\0" * 4 + security_trailer() + token
+                body = b"\0" * 4 + security_trailer(self._security) + token
                 self._sock.sendall(build_pdu(AUTH3, FIRST | LAST, self._call_id,
                                              body, len(token)))
 

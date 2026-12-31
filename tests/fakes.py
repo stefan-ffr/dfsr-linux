@@ -1,12 +1,10 @@
 """Builders for DFS metadata and an in-memory RPC server."""
 
 import hashlib
-import socket
 import struct
-import threading
 import uuid
 
-from dfsrlinux import dcerpc, frstrans
+from dfsrlinux import frstrans, rpcserver
 
 
 def ustr(text):
@@ -81,97 +79,20 @@ class FrsServer:
         raise AssertionError("unexpected opnum %d" % opnum)
 
 
-class RpcServer:
-    """Small DCE/RPC server. With a keytab it requires Kerberos privacy."""
+class RpcServer(rpcserver.Server):
+    """The real server with a handler that has request(opnum, data)."""
 
     def __init__(self, interface, handler, address="127.0.0.1", port=0,
                  keytab=None, fragment=4000):
-        self.interface, self.handler = interface, handler
-        self.keytab, self.fragment = keytab, fragment
-        self.peers = []
-        self.sock = socket.create_server((address, port))
-        self.port = self.sock.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.peers, self._last = [], None
+        self._request = handler.request
+        super().__init__(interface, self, address, port, keytab, fragment)
 
-    def close(self):
-        self.sock.shutdown(socket.SHUT_RDWR)  # wakes accept()
-        self.sock.close()
-
-    def _accept(self):
-        while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
-            with conn:
-                try:
-                    self._serve(conn)
-                except (dcerpc.RpcError, OSError):
-                    pass  # client is gone or was refused
-
-    def _serve(self, conn):
-        security = None
-        while True:
-            pdu = dcerpc.receive_pdu(conn)
-            if pdu.kind == dcerpc.BIND:
-                security = self._bind(conn, pdu)
-            elif pdu.kind == dcerpc.AUTH3:
-                security.step(pdu.token)
-                security.check_established()
-                self.peers.append(security.peer)
-            else:
-                self._request(conn, pdu, security)
-
-    def _bind(self, conn, pdu):
-        ok = pdu.raw[32:52] == dcerpc.syntax(self.interface)
-        body = (struct.pack("<HHIH2xB3x", 5840, 5840, 1, 0, 1)
-                + struct.pack("<HH", 0 if ok else 2, 0 if ok else 1)
-                + dcerpc.syntax(dcerpc.NDR32))
-        security, token, flags = None, b"", 3
-        if self.keytab:
-            dcerpc.check_trailer(pdu)
-            security = dcerpc.KerberosSecurity.server(self.keytab)
-            token = security.step(pdu.token)
-            security.sign_header = bool(pdu.flags & dcerpc.HEADER_SIGN)
-            flags |= pdu.flags & dcerpc.HEADER_SIGN
-            body += dcerpc.security_trailer() + token
-        conn.sendall(dcerpc.build_pdu(dcerpc.BIND_ACK, flags, pdu.call_id, body,
-                                      len(token)))
-        return security
-
-    def _request(self, conn, pdu, security):
-        opnum = struct.unpack_from("<H", pdu.raw, 22)[0]
-        stub = dcerpc.open_pdu(security, pdu,
-                               40 if pdu.flags & dcerpc.OBJECT else 24)
-        try:
-            data = self.handler.request(opnum, stub)
-        except dcerpc.RpcFault as e:
-            conn.sendall(dcerpc.build_pdu(
-                dcerpc.FAULT, 3, pdu.call_id,
-                struct.pack("<IHBxII", 0, 0, 0, e.status, 0)))
-            return
-        parts = [data[i:i + self.fragment]
-                 for i in range(0, len(data), self.fragment)] or [b""]
-        for i, part in enumerate(parts):
-            flags = (i == 0) | (i == len(parts) - 1) << 1
-            conn.sendall(dcerpc.seal_pdu(
-                security, dcerpc.RESPONSE, flags, pdu.call_id,
-                struct.pack("<IHBx", len(data), 0, 0), part))
-
-
-class EndpointMapper:
-    def __init__(self, interface, port):
-        self.interface, self.port = interface, port
-
-    def request(self, opnum, data):
-        assert opnum == 3
-        size = struct.unpack_from("<I", data, 28)[0]
-        if data[32:32 + size] != dcerpc.build_tower(self.interface):
-            return b"\0" * 24 + struct.pack("<IIII", 4, 0, 0, 0x16C9A0D6)
-        tower = dcerpc.build_tower(self.interface, self.port)
-        return (b"\0" * 20 + struct.pack("<IIIII", 1, 4, 0, 1, 3)
-                + struct.pack("<II", len(tower), len(tower))
-                + dcerpc.pad(tower, 4) + struct.pack("<I", 0))
+    def handle(self, call):
+        if call._connection is not self._last:
+            self._last = call._connection
+            self.peers.append(call.peer)
+        call.reply(self._request(call.opnum, call.stub))
 
 
 def marshaled(meta_size=0, content=None, attributes=0x20, security=b"",

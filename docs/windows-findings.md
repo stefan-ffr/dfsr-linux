@@ -33,6 +33,20 @@ Debian 13 host joined with Samba 4.22.11.
 - The security descriptor of a file is sent as stored. `Get-Acl` may display
   inherited entries that are not stored; `smbcacls` shows the stored form.
 
+### Windows as the client
+
+- A Windows Server 2022 partner opens connection, session and version vector
+  requests against `dfsrlinux/server.py`, which announces 0x00050000. It finds
+  the port through our endpoint mapper.
+- It authenticates with SPNEGO and appends a mechListMIC to the last token. MIT
+  Kerberos' own SPNEGO acceptor does not count that MIC; the first request then
+  fails with "An expected per-message token was not received". `spnego.py`
+  verifies it.
+- The first request carries a verification trailer ([MS-RPCE] 2.2.2.13) after
+  its parameters.
+- It asks for the version vector with CHANGE_NOTIFY and generation 0 first and
+  expects an immediate answer, then asks with CHANGE_ALL, then waits.
+
 ## DFS namespaces
 
 - `dfsnd` reads both formats (`DomainV2`, `DomainV1`) as written by Windows.

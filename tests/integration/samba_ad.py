@@ -18,10 +18,10 @@ from samba.credentials import Credentials
 from samba.param import LoadParm
 from samba.samdb import SamDB
 
-from dfsrlinux import adconfig, dcerpc, dfsnd, frstrans, probe
+from dfsrlinux import adconfig, dcerpc, dfsnd, frstrans, probe, rpcserver
 from dfsrlinux.directory import Directory, credentials, ticket_cache
 from dfsrlinux.namespaces import read_namespace
-from tests.fakes import (EndpointMapper, FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
+from tests.fakes import (FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
 
 WORK = os.environ["WORK"]
 DC = "dc1.dfsrlab.test"
@@ -218,9 +218,10 @@ class SambaAD(unittest.TestCase):
             self.ids["group"], self.ids["inbound"], self.ids["folder"])
         server = RpcServer(frstrans.INTERFACE, handler, "127.0.0.2",
                            keytab=keytab)
-        mapper = RpcServer(dcerpc.EPMAPPER,
-                           EndpointMapper(frstrans.INTERFACE, server.port),
-                           "127.0.0.2", 135)
+        mapper = rpcserver.Server(
+            dcerpc.EPMAPPER,
+            rpcserver.EndpointMapper({frstrans.INTERFACE: server.port}),
+            "127.0.0.2", 135)
         self.addCleanup(server.close)
         self.addCleanup(mapper.close)
         return server
