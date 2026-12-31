@@ -146,7 +146,7 @@ class Limits(unittest.TestCase):
         with mock.patch.object(rpcserver, "MAX_PER_PRINCIPAL", 1):
             self.assertFalse(s.admit_principal(new[0], "stranger"))
             self.assertTrue(s.admit_principal(new[0], "a"))
-            self.assertFalse(s.admit_principal(new[1], "a"))
+            self.assertFalse(s.admit_principal(new[1], "A"))
             self.assertTrue(s.admit_principal(new[2], "b"))
 
     def test_errors_do_not_end_the_server(self):

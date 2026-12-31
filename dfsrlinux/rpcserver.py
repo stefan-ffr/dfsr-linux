@@ -392,6 +392,7 @@ class Server:
 
     def admit_principal(self, connection, principal):
         """Called when the client has proven who it is."""
+        principal = principal.lower()  # AD ignores case
         if self._allowed and not self._allowed(principal):
             return False
         with self._lock:
