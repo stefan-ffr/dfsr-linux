@@ -49,6 +49,12 @@ Debian 13 host joined with Samba 4.22.11.
 - It installed a directory and files of 17 bytes and 2 MiB that a simulated
   replicated folder offered. SHA-1, alternate data stream and security
   descriptor were the same on Windows. Uncompressed `XBLO` blocks are accepted.
+- Windows does not offer a partner the files it got from that same partner: its
+  version vector lists the partner's database, but RequestUpdates returns nothing
+  for it. Files from a third server are offered. The likely reason is that the
+  partner's own version vector already contains them. So a server must never
+  announce versions that its receiving side does not have, and both sides need
+  one common state.
 
 ## DFS namespaces
 
