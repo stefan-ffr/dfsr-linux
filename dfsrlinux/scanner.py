@@ -12,10 +12,11 @@ import time
 
 from . import frstrans
 from .filestore import ObjectReader
-from .receiver import (DIRECTORY_FLAGS, GONE, PRESENT, STAGING, ReceiveError,
-                       fingerprint, fold, same, unpack)
+from .receiver import (DIRECTORY_FLAGS, GONE, INCOMPLETE, PRESENT, STAGING,
+                       ReceiveError, fingerprint, fold, same, unpack)
 
 FENCE = 3                  # what Windows uses for ordinary changes
+MAX_DEPTH = 200            # one open directory per level
 SETTLE = 2 * 10 ** 9       # leave files alone that were written just now (ns)
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 INVALID = set('<>:"/\\|?*') | {chr(i) for i in range(32)}
@@ -62,7 +63,7 @@ class Scanner:
 
     # --- what is there ---
 
-    def _list(self, fd, parent, device, entries, blocked):
+    def _list(self, fd, parent, device, entries, blocked, depth=0):
         """Collect everything below fd. blocked: directories whose content
         could not be read; nothing in there counts as deleted."""
         names = {}
@@ -72,7 +73,7 @@ class Scanner:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                continue
+                continue  # any other error: the whole directory is blocked
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
                 self._warn(name, "neither a file nor a directory")
             elif info.st_dev != device:
@@ -88,16 +89,20 @@ class Scanner:
                 entries.append(entry)
                 if not entry.directory:
                     continue
-                try:
-                    below = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
-                except OSError as e:
-                    log.warning("%s: %s", name, e)
+                if depth >= MAX_DEPTH:
+                    self._warn(name, "nested too deeply")
                     blocked.append(entry)
                     continue
                 try:
-                    self._list(below, entry, device, entries, blocked)
-                finally:
-                    os.close(below)
+                    below = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+                    try:
+                        self._list(below, entry, device, entries, blocked,
+                                   depth + 1)
+                    finally:
+                        os.close(below)
+                except OSError as e:
+                    log.warning("%s: %s", name, e)
+                    blocked.append(entry)
 
     def _open(self, entry):
         """Open an entry without following symbolic links."""
@@ -229,6 +234,8 @@ class Scanner:
                 unsettled.append(entry)
                 continue  # the directory itself is postponed
             record = known.get(entry.uid)
+            if record and record.order == INCOMPLETE:
+                continue
             old = unpack(record.raw) if record else None
             try:
                 fields, seen = self._examine(entry, old, record)

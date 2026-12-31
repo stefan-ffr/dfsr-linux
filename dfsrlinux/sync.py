@@ -26,6 +26,7 @@ from .scanner import Scanner
 
 RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
+CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
 ERRORS = (DirectoryError, ReceiveError, frstrans.FrsError, RuntimeError,
           OSError, ValueError)
 
@@ -89,25 +90,33 @@ class Service:
         with self._directory_lock:
             lp, tickets, creds = self._login()
             realm = lp.get("realm").upper()
-            inbound, partners = {}, {}
+            inbound, partners, found = {}, {}, None
             with tickets:
                 directory = Directory(args.dc, lp, creds)
                 for host in args.partner:
-                    found = adconfig.read_partnership(
-                        directory, args.group, args.host, host)
-                    principal = "%s@%s" % (adconfig.account(directory, host), realm)
+                    try:
+                        found = adconfig.read_partnership(
+                            directory, args.group, args.host, host)
+                        principal = "%s@%s" % (
+                            adconfig.account(directory, host), realm)
+                    except adconfig.NotConfigured as e:
+                        log.warning("%s is no partner: %s", host, e)
+                        continue
                     for connection in found.inbound:
                         if connection.enabled:
                             inbound.setdefault(host, connection.guid)
                     for connection in found.outbound:
                         if connection.enabled:
                             partners[connection.guid] = found.group_guid, principal
+            if found is None:
+                raise adconfig.NotConfigured("none of the partners is configured")
             folders = [f.guid for f in found.folders
                        if f.name.lower() == args.folder.lower()]
         if not folders:
-            raise ReceiveError("no replicated folder named %s" % args.folder)
+            raise adconfig.NotConfigured("no replicated folder named %s" % args.folder)
         if not inbound and not partners:
-            raise ReceiveError("no enabled connection with a partner")
+            raise adconfig.NotConfigured(
+                "no enabled connection with a partner")
         return Config(found.group_guid, folders[0], inbound, partners)
 
     # --- threads ---
@@ -169,13 +178,20 @@ class Service:
             time.sleep(self.args.scan_interval)
 
     def _watch_config(self):
+        confirmed = time.monotonic()
         while True:
             time.sleep(CONFIG_INTERVAL)
             try:
                 config = self.read_config()
+            except adconfig.NotConfigured:
+                raise
             except ERRORS as e:
+                if time.monotonic() - confirmed > CONFIG_LIFETIME:
+                    raise ReceiveError("configuration not confirmed for too "
+                                       "long: %s" % e) from e
                 log.warning("cannot read the configuration: %s", e)
                 continue
+            confirmed = time.monotonic()
             if config != self.config:
                 raise ReceiveError("the configuration has changed")
 

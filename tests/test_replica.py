@@ -176,6 +176,54 @@ class TwoWay(unittest.TestCase):
             {"both", "both/a", "both/b", "both/below", "both/below/a",
              "both/below/b"})
 
+    def test_merged_directory_is_fetched_again_after_an_error(self):
+        os.mkdir(self.b.path("both"))
+        self.b.write("both/b", b"b")
+        self.b.scanner.scan()
+        os.mkdir(self.a.path("both"))
+        os.chmod(self.a.path("both"), 0o711)
+        self.a.scanner.scan()  # later, so a wins
+        self.assertGreater(self.a.state.objects()[0][1].order,
+                           self.b.state.objects()[0][1].order)
+        with mock.patch.object(self.b.receiver, "_fetch", side_effect=OSError):
+            self.assertEqual(self.b.fetch_from(self.a).failed, 1)
+        self.b.scanner.scan()
+        uid = self.a.state.objects()[0][0]
+        self.assertEqual(self.b.state.get(uid).order, receiver.INCOMPLETE)
+        fetched = []
+        original = self.b.receiver._fetch
+
+        def fetch(download, update, *args):
+            fetched.append(update.name)
+            return original(download, update, *args)
+
+        with mock.patch.object(self.b.receiver, "_fetch", fetch):
+            self.assertEqual(self.b.fetch_from(self.a).failed, 0)
+        self.assertEqual(fetched, ["both"])
+        self.assertEqual(set(self.sync()), {"both", "both/b"})
+
+    def test_deep_directories(self):
+        self.fill()
+        deep = self.a.path(*"d" * 8)
+        os.makedirs(deep)
+        self.sync()
+        with mock.patch.object(scanner, "MAX_DEPTH", 3):
+            self.assertEqual(self.a.scanner.scan(), 0)  # nothing is deleted
+
+    def test_unreadable_directory_deletes_nothing(self):
+        self.fill()
+        listdir = os.listdir
+        large = os.stat(self.a.path("dir")).st_ino
+
+        def broken(fd):
+            if isinstance(fd, int) and os.fstat(fd).st_ino == large:
+                raise OSError(5, "input/output error")
+            return listdir(fd)
+
+        with mock.patch.object(os, "listdir", broken):
+            self.assertEqual(self.a.scanner.scan(), 0)
+        self.sync(1)
+
     def test_deleted_here_filled_there(self):
         self.fill()
         shutil.rmtree(self.a.path("dir"))

@@ -11,6 +11,10 @@ Partnership = namedtuple(
     "Partnership", "group_name group_guid folders inbound outbound")
 
 
+class NotConfigured(DirectoryError):
+    """The directory answered, and the answer is no."""
+
+
 def _guid(entry):
     value = entry.raw("objectGUID")
     if value is None or len(value) != 16:
@@ -25,8 +29,8 @@ def _computer(directory, host):
         "(&(objectClass=computer)(sAMAccountName=%s$))" % escape_filter(short),
         ["sAMAccountName"])
     if len(found) != 1:
-        raise DirectoryError("computer account %s$: %d matches"
-                             % (short, len(found)))
+        raise NotConfigured("computer account %s$: %d matches"
+                            % (short, len(found)))
     return found[0]
 
 
@@ -61,8 +65,8 @@ def read_partnership(directory, group_name, own_host, partner_host):
         % escape_filter(group_name),
         ["objectGUID", "name"])
     if len(groups) != 1:
-        raise DirectoryError("replication group %r: %d matches"
-                             % (group_name, len(groups)))
+        raise NotConfigured("replication group %r: %d matches"
+                            % (group_name, len(groups)))
     group = groups[0]
 
     folders = [
@@ -79,8 +83,8 @@ def read_partnership(directory, group_name, own_host, partner_host):
     for host in (own_host, partner_host):
         dn = members.get(_computer_dn(directory, host).lower())
         if dn is None:
-            raise DirectoryError("%s is not a member of group %r"
-                                 % (host, group_name))
+            raise NotConfigured("%s is not a member of group %r"
+                                % (host, group_name))
         member_dns.append(dn)
     own_dn, partner_dn = member_dns
 

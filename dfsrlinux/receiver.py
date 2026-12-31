@@ -32,7 +32,8 @@ from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
 GONE, PRESENT, SKIPPED = 0, 1, 2
-MAX_DEPTH = 1000
+MAX_DEPTH = 400
+INCOMPLETE = ""  # order of an object that has to be fetched again
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 log = logging.getLogger("dfsr-receive")
@@ -45,6 +46,10 @@ Result = collections.namedtuple("Result", "stored removed skipped failed")
 
 
 class ReceiveError(Exception):
+    pass
+
+
+class TooDeep(ReceiveError, Unsupported):
     pass
 
 
@@ -253,13 +258,16 @@ class State:
         self._db.execute("UPDATE objects SET seen = ? WHERE uid = ?",
                          (seen, key(uid)))
 
-    def commit(self, changes, version):
+    def commit(self, changes, version, incomplete=None):
         """Store local changes, [(Update, state, seen)], in one step."""
         self._db.execute("BEGIN IMMEDIATE")
         try:
             for update, state, seen in changes:
                 self.put(update, state)
                 self.see(update.uid, seen)
+            if incomplete:
+                self._db.execute("UPDATE objects SET ord = ? WHERE uid = ?",
+                                 (INCOMPLETE, key(incomplete)))
             self._db.execute("UPDATE info SET value = ? WHERE name = 'version'",
                              (str(version),))
         except BaseException:
@@ -357,7 +365,7 @@ class Receiver:
     def _directory_fd(self, uid, depth=0, state=None):
         """Open a known directory without following symbolic links."""
         if depth > MAX_DEPTH:
-            raise ReceiveError("directory cycle")
+            raise TooDeep("directories are nested too deeply")
         if uid == self.root_uid:
             return os.open(".", DIRECTORY_FLAGS, dir_fd=self._root_fd)
         if self._staged(uid):
@@ -745,7 +753,8 @@ class Receiver:
         version += 1
         changes.append((self.mint(loser, version, present=0, name_conflict=1),
                         GONE, None))
-        self.state.commit(changes, version)
+        # Its permissions are still those of the loser.
+        self.state.commit(changes, version, incomplete=winner.uid)
 
     def _was_skipped(self, update):
         return update.is_directory and update.uid in self._skipped_before
