@@ -23,8 +23,22 @@ name (`is_myname_or_ipaddr()`).
   "Hostname ... is not ours".
 
 Expected symptom: access works, then fails once the link's lifetime (600 s in
-Samba) is over. **This follows from reading specification and source. It has not
-been observed yet**; `lab/README.md` contains the test.
+Samba) is over.
+
+**Not confirmed in the lab.** With a Samba host as the only active root target,
+Windows Server 2022 as the client kept working for 14 minutes and renewed the
+link after about 10. Its cache holds the link as `\\server\share\link`, so it
+never asked with the domain name. Other clients have not been tried.
+
+## A link is sometimes shown as itself instead of its target
+
+Seen with Windows Server 2022 as the client: list the namespace root, flush the
+client's DFS cache (`dfsutil cache referral|domain|provider flush`), then
+`dir \\server\public\data`. Samba's link appears as an item with only the
+`ReparsePoint` attribute instead of the target's content. `dir ...\data\` works
+and also clears the condition. The same sequence against a Windows namespace
+server works. `smb3 directory leases = no` does not help. It did not occur
+during the 14 minutes without flushing. The cause is unknown.
 
 ## Python: authenticated generic RPC connections crash
 

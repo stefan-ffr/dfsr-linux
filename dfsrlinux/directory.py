@@ -1,6 +1,7 @@
 """Read-only access to Active Directory through Samba's LDAP client."""
 
 import contextlib
+import os
 import tempfile
 
 PAGE_SIZE = 500
@@ -60,13 +61,20 @@ def credentials(smb_conf=None, ccache=None):
 
 @contextlib.contextmanager
 def ticket_cache(lp, creds, ccache=None):
-    """Yield a ccache name that GSSAPI can use for the same identity."""
+    """Yield a ccache name that GSSAPI can use for the same identity.
+
+    Must be entered before creds are used for LDAP: Samba keeps the first
+    ticket cache of a credentials object and ignores the name given later.
+    """
     if ccache:
         yield ccache
         return
     with tempfile.TemporaryDirectory(prefix="dfsr-") as directory:
-        name = "FILE:%s/ccache" % directory
+        path = os.path.join(directory, "ccache")
+        name = "FILE:" + path
         creds.get_named_ccache(lp, name)
+        if not os.path.exists(path):
+            raise RuntimeError("credentials already have another ticket cache")
         yield name
 
 

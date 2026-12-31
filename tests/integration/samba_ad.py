@@ -280,9 +280,15 @@ class SambaAD(unittest.TestCase):
         creds.set_password(PASSWORD)
         creds.set_realm("DFSRLAB.TEST")
         with ticket_cache(self.lp, creds) as ccache:
+            Directory(DC, self.lp, creds)
             with frstrans.connect(FS1, ccache, timeout=5) as transport:
                 transport.check_connectivity(self.ids["group"],
                                              self.ids["inbound"])
+
+            # Samba would silently ignore the new name here
+            with self.assertRaises(RuntimeError):
+                with ticket_cache(self.lp, creds):
+                    pass
 
     def test_real_endpoint_mapper(self):
         """Samba's own endpoint mapper understands our request."""

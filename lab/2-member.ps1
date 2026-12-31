@@ -7,8 +7,9 @@
 #>
 #Requires -RunAsAdministrator
 param(
-    [Parameter(Mandatory)][string]$DcAddress,
-    [string]$DomainName = 'dfsrlab.test'
+    [Parameter(Mandatory)][string[]]$DcAddress,
+    [string]$DomainName = 'dfsrlab.test',
+    [pscredential]$Credential
 )
 $ErrorActionPreference = 'Stop'
 
@@ -21,5 +22,5 @@ Install-WindowsFeature FS-FileServer, FS-DFS-Replication, FS-DFS-Namespace, `
     RSAT-DFS-Mgmt-Con, RSAT-AD-PowerShell | Out-Null
 Get-NetAdapter -Physical | Where-Object Status -eq 'Up' |
     Set-DnsClientServerAddress -ServerAddresses $DcAddress
-Add-Computer -DomainName $DomainName -Restart `
-    -Credential (Get-Credential "$DomainName\Administrator")
+if (-not $Credential) { $Credential = Get-Credential "$DomainName\Administrator" }
+Add-Computer -DomainName $DomainName -Credential $Credential -Restart

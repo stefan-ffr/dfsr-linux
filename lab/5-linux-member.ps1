@@ -5,7 +5,7 @@
   Auf fs1 als Domaenen-Administrator ausfuehren, nachdem deb1 der Domaene
   beigetreten ist. deb1 bekommt bewusst noch keinen Ordner (Membership):
   fuer die drei Aufrufe von dfsr-probe genuegen Mitglied und Verbindung.
-  Ungeprueft: ob Add-DfsrMember einen Rechner ohne DFS-R-Dienst annimmt.
+  Add-DfsrMember nimmt den Rechner auch ohne DFS-R-Dienst an.
 #>
 #Requires -RunAsAdministrator
 param(

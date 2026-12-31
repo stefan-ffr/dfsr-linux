@@ -8,7 +8,9 @@
 #Requires -RunAsAdministrator
 param(
     [string]$DomainName = 'dfsrlab.test',
-    [string]$NetbiosName = 'DFSRLAB'
+    [string]$NetbiosName = 'DFSRLAB',
+    # Ohne Angabe wird das Kennwort fuer die AD-Wiederherstellung abgefragt.
+    [securestring]$SafeModePassword
 )
 $ErrorActionPreference = 'Stop'
 
@@ -18,6 +20,8 @@ if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) {
 if ($env:COMPUTERNAME -ne 'dc1') { throw 'Der Rechner muss dc1 heissen.' }
 
 Install-WindowsFeature AD-Domain-Services, DNS -IncludeManagementTools | Out-Null
+if (-not $SafeModePassword) {
+    $SafeModePassword = Read-Host -AsSecureString 'Kennwort fuer die AD-Wiederherstellung'
+}
 Install-ADDSForest -DomainName $DomainName -DomainNetbiosName $NetbiosName `
-    -InstallDns -SafeModeAdministratorPassword (
-        Read-Host -AsSecureString 'Kennwort fuer die AD-Wiederherstellung') -Force
+    -InstallDns -SafeModeAdministratorPassword $SafeModePassword -Force

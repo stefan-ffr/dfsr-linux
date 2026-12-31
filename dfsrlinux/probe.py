@@ -7,6 +7,7 @@ connection object, EstablishConnection replaces that client's connection.
 """
 
 import argparse
+import contextlib
 import json
 import socket
 import sys
@@ -118,37 +119,41 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     report = Report(args.json)
-    try:
-        lp, creds = credentials(args.smb_conf, args.ccache)
-    except (RuntimeError, OSError) as e:
-        report.add("Credentials", False, _describe(e))
-        return report.finish()
+    with contextlib.ExitStack() as stack:
+        try:
+            lp, creds = credentials(args.smb_conf, args.ccache)
+            ccache = stack.enter_context(ticket_cache(lp, creds, args.ccache))
+        except (RuntimeError, OSError) as e:
+            report.add("Credentials", False, _describe(e))
+        else:
+            probe(report, args, lp, creds, ccache)
+    return report.finish()
 
+
+def probe(report, args, lp, creds, ccache):
     try:
         partnership = adconfig.read_partnership(
             Directory(args.dc, lp, creds), args.group, args.host, args.partner)
         connection = choose_connection(partnership, args.connection)
     except (DirectoryError, RuntimeError) as e:
         report.add("AD configuration", False, _describe(e))
-        return report.finish()
+        return
     report.add("AD configuration", True, "group %s, connection %s, folders: %s" % (
         partnership.group_guid, connection,
         ", ".join(f.name for f in partnership.folders) or "none"))
 
     try:
-        with ticket_cache(lp, creds, args.ccache) as ccache:
-            transport = frstrans.connect(
-                args.partner, ccache, args.target_principal, args.timeout)
+        transport = frstrans.connect(
+            args.partner, ccache, args.target_principal, args.timeout)
     except Exception as e:  # GSSAPI has its own exception tree
         report.add("RPC bind", False, _describe(e))
-        return report.finish()
+        return
     report.add("RPC bind", True, "Kerberos, packet privacy, header signing: %s"
                % ("yes" if transport.sign_header else "no"))
 
     with transport:
         run_calls(report, transport, partnership, connection,
                   args.protocol_version)
-    return report.finish()
 
 
 if __name__ == "__main__":

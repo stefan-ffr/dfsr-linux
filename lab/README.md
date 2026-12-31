@@ -17,7 +17,8 @@ erlaubt höchstens fünf Minuten Abweichung.
 ## Reihenfolge
 
 Die Skripte brechen ausserhalb der Labordomäne `dfsrlab.test` ab. Sie sind
-syntaktisch geprüft, aber noch nie auf Windows gelaufen.
+auf Windows Server 2022 (englisch) gelaufen. Kennwörter fragen sie ab, oder man
+übergibt sie mit `-SafeModePassword` und `-Credential`.
 
 1. `dc1`: `.\1-dc1.ps1`
 2. `fs1`, `fs2`: `.\2-member.ps1 -DcAddress <IP von dc1>`
@@ -32,7 +33,7 @@ entschlüsseln. Keytabs und Mitschnitte gehören nicht ins Repository.
 ## deb1
 
 ```sh
-apt install samba winbind python3-samba python3-gssapi krb5-user
+apt install samba winbind python3-samba samba-dsdb-modules python3-gssapi krb5-user
 ```
 
 `/etc/samba/smb.conf`:
@@ -83,9 +84,8 @@ Danach ohne `--dry-run` und mit `--once`. Von einem Windows-Rechner aus prüfen:
 1. `dir \\deb1\public\data` (Links ohne AD-Verweis)
 2. `deb1` als Root-Ziel eintragen:
    `New-DfsnRootTarget -Path \\dfsrlab.test\public -TargetPath \\deb1.dfsrlab.test\public`.
-   Offen ist, ob Windows das zulässt: Der Befehl spricht vermutlich mit dem
-   DFS-Dienst des Ziels, und Samba beantwortet diese Aufrufe nicht.
+   Windows lehnt das ab. Der Umweg über das AD steht in
+   [docs/windows-findings.md](../docs/windows-findings.md).
 3. `fs1` und `fs2` als Root-Ziele abschalten, dann `dir \\dfsrlab.test\public\data`
 4. **Länger als die Lebensdauer des Links warten** (Samba meldet 600 Sekunden)
-   und wiederholen. Hier wird ein Fehler erwartet, siehe
-   [docs/samba-findings.md](../docs/samba-findings.md).
+   und wiederholen. Mit Windows Server 2022 als Client funktioniert das.

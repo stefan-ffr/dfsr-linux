@@ -15,25 +15,26 @@ This is an independent implementation from Microsoft's open specifications
 ([MS-FRS2], [MS-RDC], [MS-DFSNM], [MS-DFSC], [MS-BKUP], [MS-XCA]). It is not
 affiliated with Microsoft or the Samba team.
 
-> **Status: early development. It does not replicate files yet.** Nothing here
-> has been tested against Windows so far. Do not use it in production.
+> **Status: early development. It does not replicate files yet.** Opening
+> a DFS-R session works against Windows Server 2022, no other version has been
+> tried. Do not use it in production.
 
 ## What exists
 
 | Part | Purpose | Tested |
 |---|---|---|
-| `dfsr-probe` | Opens a DFS-R connection to a partner: Kerberos, then CheckConnectivity, EstablishConnection, EstablishSession | against a simulated partner, with tickets from a real Samba AD |
-| `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from a real Samba AD; not yet with clients |
-| `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Samba's RPC service |
-| `lab/` | Scripts for a Windows test lab (German) | syntax only |
+| `dfsr-probe` | Opens a DFS-R connection to a partner: Kerberos, then CheckConnectivity, EstablishConnection, EstablishSession | against Windows Server 2022 in a Windows domain, and a simulated partner in a Samba AD |
+| `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
+| `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
+| `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
+What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.md).
 
 ## Roadmap
 
-1. Namespaces: `dfsnd` with real clients
-2. Connection and version vector with a Windows partner. **This step decides
-   whether the rest is feasible.**
+1. Namespaces: `dfsnd` with real clients (works, one deviation open)
+2. Connection (works) and version vector with a Windows partner
 3. Receive only: files, ACLs, alternate data streams
 4. Send, conflicts, deletions
 5. Remote Differential Compression
@@ -42,9 +43,9 @@ What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
 
 ## Usage
 
-Requires Python 3.11, and on Debian `python3-samba` and `python3-gssapi`. The
-host must be joined to the domain; run as root to use its machine account, or
-pass `--ccache` with an existing Kerberos ticket.
+Requires Python 3.11, and on Debian `python3-samba`, `samba-dsdb-modules`
+(Samba's LDAP client) and `python3-gssapi`. The host must be joined to the
+domain; run as root to use its machine account, or pass `--ccache` with an existing Kerberos ticket.
 
 ```sh
 python3 -m dfsrlinux.probe --dc dc1.example.test --partner fs1.example.test --group RG
