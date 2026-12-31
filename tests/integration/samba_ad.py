@@ -82,7 +82,8 @@ def fill():
 
     # Normally registered by samba_spnupdate, which does not run here.
     dc = ldb.Message(ldb.Dn(sam, "CN=DC1,OU=Domain Controllers," + base))
-    dc["spn"] = ldb.MessageElement("ldap/" + DC, ldb.FLAG_MOD_ADD,
+    dc["spn"] = ldb.MessageElement(["ldap/" + DC, "ldap/%s/dfsrlab.test" % DC],
+                                   ldb.FLAG_MOD_ADD,
                                    "servicePrincipalName")
     sam.modify(dc)
 
@@ -281,6 +282,16 @@ class SambaAD(unittest.TestCase):
         self.assertEqual(controllers._known, [DC, "fs1.dfsrlab.test"])
         with mock.patch.object(directory, "_srv", side_effect=DirectoryError):
             self.assertEqual(controllers.choose(self.lp), DC)  # still known
+            self.assertEqual(controllers.login(SMB_CONF, CCACHE)[0], DC)
+
+    def test_dns_names_a_member_as_domain_controller(self):
+        """It proves its own name, but must not pass for a DC."""
+        original = os.environ["KRB5_CONFIG"]
+        self.addCleanup(os.environ.__setitem__, "KRB5_CONFIG", original)
+        controllers = DomainControllers()
+        with mock.patch.object(controllers, "choose", return_value=FS1), \
+                self.assertRaisesRegex(DirectoryError, "not proven"):
+            controllers.login(SMB_CONF, CCACHE)
 
     def test_namespaces(self):
         new = read_namespace(self.directory, "NEW")

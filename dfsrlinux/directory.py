@@ -6,9 +6,11 @@ import random
 import shutil
 import socket
 import tempfile
+import time
 import weakref
 
 PAGE_SIZE = 500
+PROOF_LIFETIME = 3600
 CONNECT_TIMEOUT = 5  # Samba itself waits two minutes for a dead server
 
 
@@ -109,6 +111,27 @@ def _own_site(lp, server):
     return found.client_site or None
 
 
+def _prove(server, realm, ccache):
+    """Make sure that a name from DNS belongs to a domain controller.
+
+    Any computer may register ldap/<own name>, so authentication alone does not
+    tell. The name with the domain as third part is reserved for domain
+    controllers, and only for them the KDC issues a ticket. A false KDC cannot:
+    it does not know our key.
+    """
+    import gssapi
+
+    name = "ldap/%s/%s@%s" % (server, realm.lower(), realm.upper())
+    try:
+        gssapi.SecurityContext(
+            name=gssapi.Name(name, gssapi.NameType.kerberos_principal),
+            creds=gssapi.Credentials(usage="initiate", store={"ccache": ccache}),
+            mech=gssapi.MechType.kerberos, usage="initiate").step()
+    except gssapi.exceptions.GSSError as e:
+        raise DirectoryError("%s, named by DNS, is not proven to be a domain "
+                             "controller: %s" % (server, e)) from e
+
+
 class DomainControllers:
     """Finds a domain controller that answers, and keeps Kerberos on it.
 
@@ -121,6 +144,7 @@ class DomainControllers:
     def __init__(self, fixed=None):
         self._fixed = fixed
         self._known = []
+        self._proven = {}  # {server: until}
         self._system = os.environ.get("KRB5_CONFIG", "/etc/krb5.conf")
         self._directory = tempfile.mkdtemp(prefix="dfsr-krb5-")
         weakref.finalize(self, shutil.rmtree, self._directory, True)
@@ -144,7 +168,14 @@ class DomainControllers:
     def login(self, smb_conf=None, ccache=None):
         """Return (dc, lp, creds). In this order: Samba reads the Kerberos
         configuration when it loads the credentials."""
-        dc = self.choose(load_smb_conf(smb_conf))
+        lp = load_smb_conf(smb_conf)
+        dc = self.choose(lp)
+        if not self._fixed and time.monotonic() > self._proven.get(dc, 0):
+            # Credentials of its own, because they stay with one ticket cache.
+            lp, creds = credentials(smb_conf, ccache)
+            with ticket_cache(lp, creds, ccache) as name:
+                _prove(dc, lp.get("realm"), name)
+            self._proven[dc] = time.monotonic() + PROOF_LIFETIME
         return dc, *credentials(smb_conf, ccache)
 
     def choose(self, lp):
