@@ -33,12 +33,19 @@ class Member:
         self.receiver.close()
         self.state.close()
 
-    def fetch_from(self, other):
+    def fetch_from(self, other, before_download=None):
         with frstrans.FrsTransport(dcerpc.Connection(
                 "127.0.0.1", other.server.port, frstrans.INTERFACE,
                 timeout=10)) as transport:
             transport.establish_connection(other.group, other.connection)
             transport.establish_session(other.connection, self.folder)
+            if before_download:
+                download = transport.download
+
+                def patched(*args):
+                    before_download()
+                    return download(*args)
+                transport.download = patched
             return self.receiver.synchronize(transport, other.connection)[0]
 
     def path(self, *parts):
@@ -69,6 +76,53 @@ class Member:
                 with open(os.path.join(base, name), "rb") as f:
                     found.append(f.read())
         return found
+
+
+class Versions(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "state")
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.path))
+
+    def fill(self):
+        """Versions of three origins, also above 2^63 and with gaps."""
+        state = receiver.State(self.path)
+        origins, folder, updates = [uuid4() for _ in range(3)], uuid4(), []
+        for i in range(300):
+            uid = uuid4(), i
+            updates.append(frstrans.Update(
+                i % 3 != 0, 0, 0, 3, 0, 0, folder, b"\0" * 20, b"\0" * 16, *uid,
+                origins[i % 3], i * 7 + (2 ** 63 if i % 2 else 0), folder, 1,
+                "n%d" % i, 0))
+            state.put(updates[-1], receiver.PRESENT)
+        vector = [frstrans.Interval(origins[0], 0, 900),
+                  frstrans.Interval(origins[0], 1000, 2 ** 64 - 1),
+                  frstrans.Interval(origins[2], 2 ** 63 + 100, 2 ** 63 + 1500),
+                  frstrans.Interval(uuid4(), 0, 99)]
+        return state, updates, vector
+
+    def compare(self, state, updates, vector):
+        for kind in (frstrans.UPDATE_ALL, frstrans.UPDATE_TOMBSTONES,
+                     frstrans.UPDATE_LIVE):
+            for limit in (1, 10, 1000):
+                self.assertEqual(
+                    server.answer(state.versions(
+                        vector, server.KINDS.get(kind, (0, 1)), limit + 1), limit),
+                    server.page(updates, vector, kind, limit))
+
+    def test_same_answers_as_without_an_index(self):
+        state, *rest = self.fill()
+        self.compare(state, *rest)
+        state.close()
+
+    def test_older_state_files_get_the_index(self):
+        state, *rest = self.fill()
+        state._db.execute("DROP INDEX versions")
+        for column in ("origin", "number", "present"):
+            state._db.execute("ALTER TABLE objects DROP COLUMN " + column)
+        state.close()
+        state = receiver.State(self.path)
+        self.compare(state, *rest)
+        state.close()
 
 
 class TwoWay(unittest.TestCase):
@@ -105,6 +159,25 @@ class TwoWay(unittest.TestCase):
         self.b.write("text", b"text " * 5000)
         os.setxattr(self.b.path("text"), "user.DosStream.more:$DATA", b"stream\0")
         self.assertEqual(set(self.sync()), {"dir", "dir/large", "empty", "text"})
+
+    def test_deleted_between_the_list_and_the_download(self):
+        a, b = self.a, self.b
+        os.makedirs(a.path("dir", "sub"))
+        a.write("dir/one", b"1")
+        a.write("dir/sub/two", b"2")
+        a.write("stays", b"3")
+        a.scanner.scan()
+
+        def delete():
+            if os.path.exists(a.path("dir")):
+                shutil.rmtree(a.path("dir"))
+                a.scanner.scan()
+        result = b.fetch_from(a, delete)
+        self.assertEqual((result.stored, result.failed), (1, 0))
+        self.assertEqual(b.tree(), {"stays": b"3"})
+        b.fetch_from(a)
+        self.assertEqual(b.tree(), a.tree())
+        self.assertEqual(b.fetch_from(a), (0, 0, 0, 0))
 
     def test_both_directions(self):
         self.fill()

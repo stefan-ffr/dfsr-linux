@@ -49,6 +49,14 @@ class ReceiveError(Exception):
     pass
 
 
+class Vanished(ReceiveError):
+    """The partner has deleted the object since it made its list."""
+
+    def __init__(self, update):
+        super().__init__("deleted by the partner in the meantime")
+        self.update = update
+
+
 class TooDeep(ReceiveError, Unsupported):
     pass
 
@@ -144,6 +152,12 @@ def same(first, second):
     return first == second
 
 
+def _position(update):
+    """The columns origin, number, present."""
+    return (update.gvsn_db.bytes_le.hex(), "%016x" % update.gvsn_version,
+            int(bool(update.present)))
+
+
 class State:
     """What is in the directory, and which versions are known."""
 
@@ -175,8 +189,21 @@ class State:
                 UPDATE info SET value = '2' WHERE name = 'format';
                 COMMIT;
             """)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(objects)")}
+        if "origin" not in columns:
+            self._db.execute("BEGIN IMMEDIATE")
+            for column in ("origin TEXT", "number TEXT", "present INT"):
+                self._db.execute("ALTER TABLE objects ADD COLUMN " + column)
+            for uid, raw in self._db.execute(
+                    "SELECT uid, raw FROM objects WHERE raw IS NOT NULL").fetchall():
+                self._db.execute(
+                    "UPDATE objects SET origin = ?, number = ?, present = ? "
+                    "WHERE uid = ?", (*_position(unpack(raw)), uid))
+            self._db.execute("COMMIT")
         self._db.execute("CREATE INDEX IF NOT EXISTS names "
                          "ON objects (parent, folded)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS versions "
+                         "ON objects (origin, present, number)")
 
     def close(self):
         self._db.close()
@@ -241,6 +268,22 @@ class State:
         return [(split_key(uid), Record(split_key(parent), *rest))
                 for uid, parent, *rest in rows]
 
+    def versions(self, vector, present, limit):
+        """At most limit updates inside of the vector, ordered by version."""
+        found = []
+        for db, low, high in union(vector, []):
+            if len(found) == limit:
+                break
+            # One query per value lets SQLite use the index for the order, too.
+            some = [raw for value in present for raw in self._db.execute(
+                "SELECT raw, number FROM objects WHERE origin = ? AND present = ? "
+                "AND number > ? AND number <= ? ORDER BY number LIMIT ?",
+                (db.bytes_le.hex(), value, "%016x" % low, "%016x" % high,
+                 limit - len(found)))]
+            some.sort(key=lambda row: row[1])
+            found += [unpack(raw) for raw, _ in some[:limit - len(found)]]
+        return found
+
     def named(self, parent, name):
         """Present objects with this name: [(uid, Record)]"""
         rows = self._db.execute(
@@ -278,11 +321,12 @@ class State:
     def put(self, update, state):
         self._db.execute(
             "INSERT OR REPLACE INTO objects (uid, parent, name, directory, "
-            "state, gvsn, ord, raw, folded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "state, gvsn, ord, raw, folded, origin, number, present) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (key(update.uid), key(update.parent), clean(update.name),
              update.is_directory, state,
              key((update.gvsn_db, update.gvsn_version)), order(update),
-             pack(update), fold(update.name)))
+             pack(update), fold(update.name), *_position(update)))
 
     def put_times(self, uid, times):
         self._db.execute("INSERT OR REPLACE INTO times VALUES (?, ?, ?)",
@@ -505,8 +549,12 @@ class Receiver:
         current, chunks = download(update)
         writer = None
         try:
-            if current.uid != update.uid or not current.present:
+            if current.uid != update.uid:
                 raise ReceiveError("partner sent another object")
+            if not current.present:
+                if order(current) <= order(update):
+                    raise ReceiveError("partner sent an older version")
+                raise Vanished(current)
             writer = ObjectWriter(name, update.is_directory, self.acls, dir_fd)
             digest = marshal.parse(xpress.expand(chunks), writer)
             if any(current.hash) and digest != current.hash:
@@ -653,6 +701,20 @@ class Receiver:
                         removed += 1
                         continue
                     self._store(download, update)
+                except Vanished as e:
+                    old = self.state.get(update.uid)
+                    if update.is_directory and old and old.state == PRESENT:
+                        # Its entries have to go first; the next list has them.
+                        log.error("failed %s: %s", update.name, e)
+                        failed.append(update.uid)
+                        continue
+                    if (old and old.state == PRESENT
+                            and not self._staged(update.uid)):
+                        self._move_away(update.uid, old)
+                    self._dispose(update.uid, old)
+                    self.state.put(e.update, GONE)
+                    log.info("removed %s", update.name)
+                    removed += 1
                 except Unsupported as e:
                     old = self.state.get(update.uid)
                     if old and old.state == PRESENT:

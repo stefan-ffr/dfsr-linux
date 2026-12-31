@@ -11,7 +11,7 @@ import tempfile
 from . import xpress
 from .filestore import ObjectReader
 from .receiver import GONE, SKIPPED, State, fingerprint, same, unpack
-from .server import Busy, page
+from .server import KINDS, Busy, answer
 
 
 class Replica:
@@ -38,8 +38,8 @@ class Replica:
 
     def updates(self, vector, kind, limit):
         with self._state() as state:
-            return page((unpack(record.raw) for _, record in state.objects()
-                         if record.raw), vector, kind, limit)
+            return answer(
+                state.versions(vector, KINDS.get(kind, (0, 1)), limit + 1), limit)
 
     def open(self, uid):
         """See server.py. The file is copied first: its hash comes before its

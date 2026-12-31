@@ -396,8 +396,22 @@ class _Transfer:
             return data[:size], self._end and not self._buffer
 
 
+KINDS = {frstrans.UPDATE_TOMBSTONES: (0,),  # which values of Update.present
+         frstrans.UPDATE_LIVE: (1,)}
+
+
+def answer(found, limit):
+    """What a RequestUpdates call returns: ([Update], status, cursor). found has
+    more than limit entries if there are more, ordered by version."""
+    part = found[:limit]
+    cursor = (part[-1].gvsn_db, part[-1].gvsn_version) if part else (UUID(int=0), 0)
+    status = (frstrans.UPDATE_MORE if len(part) < len(found)
+              else frstrans.UPDATE_DONE)
+    return part, status, cursor
+
+
 def page(updates, vector, kind, limit):
-    """Select what a RequestUpdates call returns: ([Update], status, cursor).
+    """answer() from a collection of all updates.
 
     [MS-FRS2] 3.3.4.6.1: after an incomplete answer to UPDATE_ALL the client
     asks for the tombstones after the cursor, then for all live files.
@@ -405,15 +419,9 @@ def page(updates, vector, kind, limit):
     wanted = {entry.db: [] for entry in vector}
     for entry in vector:
         wanted[entry.db].append(entry)
-    present = {frstrans.UPDATE_TOMBSTONES: (0,),
-               frstrans.UPDATE_LIVE: (1,)}.get(kind, (0, 1))
-    found = sorted(
+    present = KINDS.get(kind, (0, 1))
+    return answer(sorted(
         (u for u in updates if u.present in present
          and any(e.low < u.gvsn_version <= e.high
                  for e in wanted.get(u.gvsn_db, ()))),
-        key=lambda u: (u.gvsn_db.bytes_le, u.gvsn_version))
-    part = found[:limit]
-    cursor = (part[-1].gvsn_db, part[-1].gvsn_version) if part else (UUID(int=0), 0)
-    status = (frstrans.UPDATE_MORE if len(part) < len(found)
-              else frstrans.UPDATE_DONE)
-    return part, status, cursor
+        key=lambda u: (u.gvsn_db.bytes_le, u.gvsn_version)), limit)
