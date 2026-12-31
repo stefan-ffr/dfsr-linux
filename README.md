@@ -27,6 +27,7 @@ affiliated with Microsoft or the Samba team.
 | `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
 | `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with two Windows Server 2022 in a full mesh: create, change, rename, move, delete, conflicts on all three servers, also while the service is killed repeatedly |
+| `dfsr-admin` | Creates and removes replication groups, folders, members and connections in AD without Windows tools | against Samba AD; not yet used for a group with Windows members |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
@@ -39,8 +40,8 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 3. Receive only: files, ACLs, alternate data streams (works, see limits)
 4. Send, detect local changes, conflicts, deletions (works with two partners)
 5. Remote Differential Compression
-6. Samba AD: create groups and namespaces without Windows tools, root referrals
-   from Samba DCs, SYSVOL replication
+6. Samba AD: replication groups without Windows tools (works), namespaces without
+   Windows tools, root referrals from Samba DCs, SYSVOL replication
 
 ## Usage
 
@@ -83,6 +84,20 @@ repeated) and replaces
 partner before local files are looked at; files that are already there but not on
 the partner are then sent, others with the same name are moved to
 `.dfsr-staging/foreign`. The same happens to the losing side of a conflict.
+
+`dfsr-admin` sets up the group in AD, with the ticket of a domain administrator:
+
+```sh
+kinit Administrator
+dfsr-admin --dc dc1.example.test create-group RG --folder data
+dfsr-admin --dc dc1.example.test add-member RG linux1
+dfsr-admin --dc dc1.example.test add-member RG fs1 --path 'data=D:\Data'   # Windows
+dfsr-admin --dc dc1.example.test connect RG       # everyone with everyone
+dfsr-admin --dc dc1.example.test show RG
+```
+
+Commands can be repeated; they only add what is missing. In a new group exactly
+one server starts with existing data: `dfsr-sync --primary`.
 
 Limits of `dfsr-sync`:
 

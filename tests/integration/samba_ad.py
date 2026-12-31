@@ -18,7 +18,7 @@ from samba.credentials import Credentials
 from samba.param import LoadParm
 from samba.samdb import SamDB
 
-from dfsrlinux import adconfig, dcerpc, dfsnd, frstrans, probe, rpcserver
+from dfsrlinux import admin, adconfig, dcerpc, dfsnd, frstrans, probe, rpcserver
 from dfsrlinux.directory import Directory, credentials, ticket_cache
 from dfsrlinux.namespaces import read_namespace
 from tests.fakes import (FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
@@ -179,10 +179,73 @@ class SambaAD(unittest.TestCase):
             self.directory, "RG1", "deb1.dfsrlab.test", "fs1.dfsrlab.test")
         self.assertEqual(p.group_guid, self.ids["group"])
         self.assertEqual(p.folders, [("data", self.ids["folder"])])
-        self.assertEqual(p.inbound, [(self.ids["inbound"], True)])
-        self.assertEqual(p.outbound, [(self.ids["outbound"], True)])
+        self.assertEqual([c[:2] for c in p.inbound], [(self.ids["inbound"], True)])
+        self.assertEqual([c[:2] for c in p.outbound], [(self.ids["outbound"], True)])
         with self.assertRaises(adconfig.DirectoryError):
             adconfig.read_partnership(self.directory, "*", "deb1", "fs1")
+
+    def run_admin(self, *args, code=0):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = admin.main(["--dc", DC, "--ccache", CCACHE,
+                                 "--smb-conf", SMB_CONF, *args])
+        self.assertEqual(result, code, out.getvalue() + err.getvalue())
+        return out.getvalue() + err.getvalue()
+
+    def count(self, expression):
+        return len(self.directory.search(self.directory.base_dn, "sub",
+                                         expression, ["name"]))
+
+    def test_admin(self):
+        name = "Büro, +(Süd)"  # special in DNs and in filters
+        everything = "(|%s)" % "".join("(objectClass=msDFSR-%s)" % c for c in (
+            "ReplicationGroup", "Content", "ContentSet", "Topology", "Member",
+            "Connection", "Subscriber", "Subscription"))
+        before = self.count(everything)
+        self.run_admin("create-group", name, "--folder", "one")
+        self.run_admin("add-member", name, "fs1.dfsrlab.test",
+                       "--path", "ONE=D:\\Data")
+        self.run_admin("add-member", name, "deb1")
+        self.run_admin("connect", name)
+        self.run_admin("add-folder", name, "two")
+        self.assertEqual(self.count(everything) - before, 3 + 2 + 2 + 2 + 2 + 4)
+
+        p = adconfig.read_partnership(self.directory, name, "deb1", "fs1")
+        self.assertEqual([f.name for f in p.folders], ["one", "two"])
+        self.assertEqual([c.enabled for c in p.inbound + p.outbound], [True, True])
+        paths = [e.text("msDFSR-StagingPath") for e in self.directory.search(
+            self.directory.base_dn, "sub", "(msDFSR-RootPath=*)",
+            ["msDFSR-StagingPath"])]
+        self.assertEqual(paths, ["D:\\Data\\DfsrPrivate\\Staging"])
+
+        # Repeating changes nothing, and a disabled connection is enabled.
+        self.assertEqual("", self.run_admin("create-group", name, "--folder", "one"))
+        self.assertEqual("", self.run_admin("add-member", name, "fs1",
+                                            "--path", "one=D:\\Data"))
+        self.assertEqual("", self.run_admin("connect", name, "fs1", "deb1"))
+        self.run_admin("add-member", name, "fs1", "--path", "one=E:\\Data", code=1)
+        writable = admin.WritableDirectory(DC, self.lp, self.creds)
+        writable.replace(p.inbound[0].dn, "msDFSR-Enabled", "FALSE")
+        self.assertIn("(disabled)", self.run_admin("show", name))
+        self.assertIn("enabled", self.run_admin("connect", name))
+        self.assertNotIn("(disabled)", self.run_admin("show"))
+
+        self.run_admin("remove-member", name, "fs1", "--yes")
+        with self.assertRaises(adconfig.NotConfigured):
+            adconfig.read_partnership(self.directory, name, "deb1", "fs1")
+        self.assertEqual(self.count("(msDFSR-RootPath=*)"), 0)
+        self.run_admin("remove-group", name, "--yes")
+        self.assertEqual(self.count(everything), before)
+
+    def test_admin_leaves_sysvol_alone(self):
+        # Samba creates this group when it provisions the domain.
+        everything = "(objectClass=*)"
+        before = self.count(everything)
+        for args in (["remove-group", "Domain System Volume", "--yes"],
+                     ["add-member", "Domain System Volume", "fs1"],
+                     ["create-group", "Domain System Volume"]):
+            self.assertIn("SYSVOL", self.run_admin(*args, code=1))
+        self.assertEqual(self.count(everything), before)
 
     def test_namespaces(self):
         new = read_namespace(self.directory, "NEW")

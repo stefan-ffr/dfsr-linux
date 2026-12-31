@@ -12,6 +12,7 @@ dynamic = ["version"]
 # Samba's Python modules come from the distribution (Debian: python3-samba).
 
 [project.scripts]
+dfsr-admin = "dfsrlinux.admin:main"
 dfsr-probe = "dfsrlinux.probe:main"
 dfsr-receive = "dfsrlinux.receive:main"
 dfsr-sync = "dfsrlinux.sync:main"

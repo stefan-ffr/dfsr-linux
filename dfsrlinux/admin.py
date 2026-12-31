@@ -1,0 +1,378 @@
+"""dfsr-admin: manage DFS-R groups in Active Directory without Windows tools.
+
+Creates the same objects as the Windows tools ([MS-FRS2] 2.3). Every command
+completes what is missing and leaves the rest alone, so one that was interrupted
+can simply be repeated.
+"""
+
+import argparse
+import os
+import re
+import sys
+import uuid
+
+from . import adconfig
+from .directory import Directory, DirectoryError, credentials, escape_filter
+
+ALWAYS = b"\xff" * 336  # replicate in every quarter of an hour of the week
+FILE_FILTER = "~*, *.bak, *.tmp"  # the default of the Windows tools
+WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^/:*?\"<>|\x00-\x1f]+\Z")
+# What Windows sets: the computer manages the settings below its own account.
+FULL = "CCDCLCSWRPWPDTLOCRSDRCWDWO"
+LOCAL_SETTINGS_SDDL = ("D:(A;;LCRPLORC;;;AU)(A;;%s;;;SY)(A;;%s;;;DA)(A;CI;%s;;;%%s)"
+                       % (FULL, FULL, FULL))
+
+
+class WritableDirectory(Directory):
+    def child(self, parent, name):
+        """The DN of an object, with special characters in the name escaped."""
+        dn = self._ldb.Dn(self._sam, parent)
+        if not dn.add_child(self._ldb.Dn(self._sam, "CN=x")):
+            raise DirectoryError("cannot name an object below %s" % parent)
+        dn.set_component(0, "CN", name)
+        return str(dn)
+
+    def _write(self, what, dn, function, *args):
+        try:
+            function(*args)
+        except self._ldb.LdbError as e:
+            raise DirectoryError("%s %s: %s" % (what, dn, e.args[-1])) from e
+
+    def add(self, dn, object_class, attrs):
+        message = {"dn": dn, "objectClass": object_class,
+                   "showInAdvancedViewOnly": "TRUE", **attrs}
+        self._write("create", dn, self._sam.add, message)
+
+    def replace(self, dn, name, value):
+        message = self._ldb.Message(self._ldb.Dn(self._sam, dn))
+        message[name] = self._ldb.MessageElement(
+            value, self._ldb.FLAG_MOD_REPLACE, name)
+        self._write("change", dn, self._sam.modify, message)
+
+    def delete_tree(self, dn):
+        self._write("delete", dn, self._sam.delete, dn, ["tree_delete:1"])
+
+    def local_settings_descriptor(self, computer_sid):
+        from samba.dcerpc import security
+        from samba.ndr import ndr_pack, ndr_unpack
+
+        sid = str(ndr_unpack(security.dom_sid, computer_sid))
+        return ndr_pack(security.descriptor.from_sddl(
+            LOCAL_SETTINGS_SDDL % sid,
+            security.dom_sid(self._sam.get_domain_sid())))
+
+
+def check_name(name):
+    if (not name or len(name) > 64 or name != name.strip()
+            or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)):
+        raise DirectoryError("%r is not a usable name" % name)
+    return name
+
+
+class Admin:
+    def __init__(self, directory, log=print):
+        self.directory = directory
+        self.log = log
+
+    # Reading
+
+    def _children(self, dn, object_class, attrs=()):
+        return self.directory.search(
+            dn, "one", "(objectClass=%s)" % object_class,
+            ["objectGUID", "name", *attrs])
+
+    def _exists(self, dn):
+        return bool(self.directory.search(dn, "base", "(objectClass=*)", ["name"]))
+
+    def group(self, name):
+        """The group's entry. SYSVOL's group is not ours to change."""
+        group = adconfig.find_group(self.directory, name)
+        if group.text("msDFSR-ReplicationGroupType", "0") != "0":
+            raise DirectoryError("%s replicates SYSVOL and is not managed here"
+                                 % group.text("name"))
+        return group
+
+    def _content(self, group):
+        return self.directory.child(group.dn, "Content")
+
+    def _topology(self, group):
+        return self.directory.child(group.dn, "Topology")
+
+    def folders(self, group):
+        return self._children(self._content(group), "msDFSR-ContentSet")
+
+    def members(self, group):
+        return self._children(self._topology(group), "msDFSR-Member",
+                              ["msDFSR-ComputerReference"])
+
+    def _member(self, group, host):
+        computer = adconfig.find_computer(self.directory, host)
+        for member in self.members(group):
+            reference = member.text("msDFSR-ComputerReference", "")
+            if reference.lower() == computer.dn.lower():
+                return member
+        raise adconfig.NotConfigured("%s is not a member of group %r"
+                                     % (host, group.text("name")))
+
+    # Writing
+
+    def _ensure(self, dn, object_class, attrs=None):
+        if self._exists(dn):
+            return False
+        self.directory.add(dn, object_class, attrs or {})
+        self.log("created %s" % dn)
+        return True
+
+    def create_group(self, name):
+        check_name(name)
+        child = self.directory.child
+        settings = child(child(self.directory.base_dn, "System"),
+                         "DFSR-GlobalSettings")
+        self._ensure(settings, "msDFSR-GlobalSettings", {"msDFSR-Flags": "48"})
+        dn = child(settings, name)
+        self._ensure(dn, "msDFSR-ReplicationGroup", {
+            "msDFSR-ReplicationGroupType": "0",
+            "msDFSR-Version": "1.0",
+            "msDFSR-Options": "1",
+            "msDFSR-TombstoneExpiryInMin": "86400",
+            "msDFSR-Schedule": ALWAYS})
+        group = self.group(name)
+        self._ensure(self._content(group), "msDFSR-Content")
+        self._ensure(self._topology(group), "msDFSR-Topology")
+
+    def add_folder(self, group_name, name):
+        check_name(name)
+        group = self.group(group_name)
+        self._ensure(self.directory.child(self._content(group), name),
+                     "msDFSR-ContentSet", {"msDFSR-FileFilter": FILE_FILTER})
+        for member in self.members(group):
+            self._subscribe(group, member, {})
+
+    def add_member(self, group_name, host, paths=None):
+        """paths: {folder: path on a Windows server}. dfsr-sync gets its
+        directory on the command line."""
+        paths = {k.lower(): v for k, v in (paths or {}).items()}
+        for path in paths.values():
+            if not WINDOWS_PATH.match(path):
+                raise DirectoryError("%r is not a path like D:\\Data" % path)
+        group = self.group(group_name)
+        unknown = set(paths) - {f.text("name").lower() for f in self.folders(group)}
+        if unknown:
+            raise adconfig.NotConfigured("no replicated folder named %s"
+                                         % ", ".join(sorted(unknown)))
+        computer = adconfig.find_computer(self.directory, host)
+        try:
+            member = self._member(group, host)
+        except adconfig.NotConfigured:
+            self._ensure(
+                self.directory.child(self._topology(group), str(uuid.uuid4())),
+                "msDFSR-Member", {"msDFSR-ComputerReference": computer.dn})
+            member = self._member(group, host)
+        self._subscribe(group, member, paths)
+
+    def _subscribe(self, group, member, paths):
+        """Tell a member's computer which folders it takes part in."""
+        reference = member.text("msDFSR-ComputerReference")
+        found = self.directory.search(reference, "base", "(objectClass=computer)",
+                                      ["objectSid"]) if reference else []
+        if not found:
+            self.log("skipped member %s: its computer no longer exists" % member.dn)
+            return
+        child = self.directory.child
+        group_guid = adconfig.guid(group).bytes_le
+        settings = child(reference, "DFSR-LocalSettings")
+        self._ensure(settings, "msDFSR-LocalSettings", {
+            "nTSecurityDescriptor": self.directory.local_settings_descriptor(
+                found[0].raw("objectSid"))})
+        subscriber = child(settings, member.text("name"))
+        self._ensure(subscriber, "msDFSR-Subscriber", {
+            "msDFSR-MemberReference": member.dn,
+            "msDFSR-ReplicationGroupGuid": group_guid})
+        for folder in self.folders(group):
+            guid = adconfig.guid(folder)
+            dn = child(subscriber, str(guid))
+            path = paths.get(folder.text("name").lower())
+            attrs = {}
+            if path:
+                private = path.rstrip("\\") + "\\DfsrPrivate\\"
+                attrs = {"msDFSR-RootPath": path,
+                         "msDFSR-StagingPath": private + "Staging",
+                         "msDFSR-ConflictPath": private + "ConflictAndDeleted"}
+            created = self._ensure(dn, "msDFSR-Subscription", {
+                "msDFSR-ContentSetGuid": guid.bytes_le,
+                "msDFSR-ReplicationGroupGuid": group_guid,
+                "msDFSR-Enabled": "TRUE",
+                "msDFSR-RootSizeInMb": "10240",
+                "msDFSR-StagingSizeInMb": "4096",
+                "msDFSR-ConflictSizeInMb": "4096",
+                "msDFSR-CachePolicy": "0",
+                "msDFSR-MaxAgeInCacheInMin": "0",
+                "msDFSR-MinDurationCacheInMin": "0",
+                "msDFSR-Options": "0", **attrs})
+            if attrs and not created:
+                self._set_path(dn, attrs)
+
+    def _set_path(self, dn, attrs):
+        """Moving an existing folder is more than a changed attribute."""
+        current = self.directory.search(dn, "base", "(objectClass=*)",
+                                        list(attrs))[0]
+        root = current.text("msDFSR-RootPath")
+        if root and root.lower() != attrs["msDFSR-RootPath"].lower():
+            raise DirectoryError("%s already uses %s" % (dn, root))
+        for name, value in attrs.items():
+            if current.text(name) is None:
+                self.directory.replace(dn, name, value)
+                self.log("set %s of %s" % (name, dn))
+
+    def connect(self, group_name, hosts=()):
+        """Connect members in both directions; all of them without hosts."""
+        group = self.group(group_name)
+        members = {m.dn: m for m in
+                   ([self._member(group, h) for h in hosts] or self.members(group))}
+        if len(members) < 2:
+            raise adconfig.NotConfigured("a connection needs two members")
+        for receiver in members:
+            for sender in members:
+                if receiver != sender:
+                    self._connect(receiver, sender)
+
+    def _connect(self, receiver, sender):
+        found = adconfig.connections(self.directory, receiver, sender)
+        if any(c.enabled for c in found):
+            return
+        if found:
+            dn = found[0].dn
+            self.directory.replace(dn, "msDFSR-Enabled", "TRUE")
+            self.log("enabled %s" % dn)
+            return
+        self._ensure(self.directory.child(receiver, str(uuid.uuid4())),
+                     "msDFSR-Connection", {
+                         "fromServer": sender,
+                         "msDFSR-Enabled": "TRUE",
+                         "msDFSR-Options": "1",
+                         "msDFSR-RdcEnabled": "TRUE",
+                         "msDFSR-RdcMinFileSizeInKb": "64"})
+
+    def _delete(self, dn):
+        self.directory.delete_tree(dn)
+        self.log("deleted %s" % dn)
+
+    def _subscribers(self, member):
+        return self.directory.search(
+            self.directory.base_dn, "sub",
+            "(&(objectClass=msDFSR-Subscriber)(msDFSR-MemberReference=%s))"
+            % escape_filter(member.dn), ["name"])
+
+    def _remove_member(self, group, member):
+        # The connections first: they name the member and would be left over.
+        for other in self.members(group):
+            for c in adconfig.connections(self.directory, other.dn, member.dn):
+                self._delete(c.dn)
+        for subscriber in self._subscribers(member):
+            self._delete(subscriber.dn)
+        self._delete(member.dn)
+
+    def remove_member(self, group_name, host):
+        group = self.group(group_name)
+        self._remove_member(group, self._member(group, host))
+
+    def remove_group(self, group_name):
+        group = self.group(group_name)
+        for member in self.members(group):
+            self._remove_member(group, member)
+        self._delete(group.dn)
+
+    def show(self, group_name=None):
+        if group_name:
+            groups = [adconfig.find_group(self.directory, group_name)]
+        else:
+            groups = self._children(adconfig.settings_dn(self.directory),
+                                    "msDFSR-ReplicationGroup")
+        for group in groups:
+            self.log("group %s  %s" % (group.text("name"), adconfig.guid(group)))
+            for folder in self.folders(group):
+                self.log("  folder %s  %s" % (folder.text("name"),
+                                              adconfig.guid(folder)))
+            members = self.members(group)
+            names = {m.dn: m.text("msDFSR-ComputerReference", "(no computer)")
+                     for m in members}
+            for member in members:
+                self.log("  member %s" % names[member.dn])
+                for sender in members:
+                    for c in adconfig.connections(self.directory, member.dn,
+                                                  sender.dn):
+                        self.log("    receives from %s%s" % (
+                            names[sender.dn], "" if c.enabled else "  (disabled)"))
+
+
+def folder_path(text):
+    folder, separator, path = text.partition("=")
+    if not separator:
+        raise argparse.ArgumentTypeError("expected FOLDER=PATH")
+    return folder, path
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="dfsr-admin", description=__doc__)
+    p.add_argument("--dc", required=True, help="domain controller (FQDN)")
+    p.add_argument("--ccache", default=os.environ.get("KRB5CCNAME")
+                   or "FILE:/tmp/krb5cc_%d" % os.getuid(),
+                   help="Kerberos ticket of a domain administrator (kinit)")
+    p.add_argument("--smb-conf")
+    commands = p.add_subparsers(dest="command", required=True)
+
+    def command(name, text):
+        c = commands.add_parser(name, help=text, description=text)
+        c.add_argument("group", nargs="?" if name == "show" else None)
+        return c
+
+    command("show", "list groups with folders, members and connections")
+    c = command("create-group", "create a replication group")
+    c.add_argument("--folder", action="append", default=[],
+                   help="also create this replicated folder (repeatable)")
+    command("add-folder", "add a replicated folder").add_argument("folder")
+    c = command("add-member", "add a computer to a group")
+    c.add_argument("host")
+    c.add_argument("--path", action="append", default=[], type=folder_path,
+                   metavar="FOLDER=PATH",
+                   help="directory on a Windows member (repeatable)")
+    command("connect", "connect members in both directions").add_argument(
+        "host", nargs="*", help="default: all members")
+    for name, text in (("remove-member", "remove a computer from a group"),
+                       ("remove-group", "remove a group and its members")):
+        c = command(name, text + "; files are not touched")
+        if name == "remove-member":
+            c.add_argument("host")
+        c.add_argument("--yes", action="store_true", required=True,
+                       help="confirm the removal")
+    args = p.parse_args(argv)
+
+    try:
+        lp, creds = credentials(args.smb_conf, args.ccache)
+        admin = Admin(WritableDirectory(args.dc, lp, creds))
+        if args.command == "show":
+            admin.show(args.group)
+        elif args.command == "create-group":
+            for folder in args.folder:
+                check_name(folder)
+            admin.create_group(args.group)
+            for folder in args.folder:
+                admin.add_folder(args.group, folder)
+        elif args.command == "add-folder":
+            admin.add_folder(args.group, args.folder)
+        elif args.command == "add-member":
+            admin.add_member(args.group, args.host, dict(args.path))
+        elif args.command == "connect":
+            admin.connect(args.group, args.host)
+        elif args.command == "remove-member":
+            admin.remove_member(args.group, args.host)
+        elif args.command == "remove-group":
+            admin.remove_group(args.group)
+    except DirectoryError as e:
+        print("dfsr-admin: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
