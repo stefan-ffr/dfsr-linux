@@ -217,6 +217,28 @@ class TwoWay(unittest.TestCase):
             self.assertEqual(self.b.tree(), {})
             os.remove(self.a.path("file"))
 
+    def test_scan_after_an_interruption(self):
+        self.fill()
+        ids = {r.name: u for u, r in self.a.state.objects()}
+        staging = self.a.path(receiver.STAGING)
+        for name in ("dir", "text"):
+            os.rename(self.a.path(name),
+                      os.path.join(staging, receiver.key(ids[name])))
+        self.a.write("text", b"a new file with the name of a staged one")
+        self.a.write("other", b"other")
+        self.assertEqual(self.a.scanner.scan(), 2)
+        for name in ("dir", "large", "text"):
+            self.assertEqual(self.a.state.get(ids[name]).state, receiver.PRESENT)
+
+    def test_directory_renamed_here_filled_there(self):
+        self.fill()
+        self.b.write("dir/new", b"new")
+        self.b.scanner.scan()
+        os.rename(self.a.path("dir"), self.a.path("renamed"))
+        self.assertEqual(self.a.fetch_from(self.b).failed, 1)
+        self.assertEqual(set(self.sync()), {
+            "renamed", "renamed/new", "renamed/large", "empty", "text"})
+
     def test_deep_directories(self):
         self.fill()
         deep = self.a.path(*"d" * 8)

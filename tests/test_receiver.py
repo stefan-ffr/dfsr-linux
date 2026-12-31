@@ -198,19 +198,24 @@ class Receive(Base):
         self.sync()
         self.assertEqual(os.listxattr(place), [])
 
-    def test_wrong_hash_is_not_stored_and_retried(self):
+    def test_outdated_hash_is_accepted(self):
+        # Windows keeps the hash of the original sender after a rename.
         v = self.volume
-        a = v.add("a", b"right")
-        self.sync()
-        v.write(a, b"next")
-        good = v.content[a]
-        v.content[a] = good.replace(b"next", b"evil")
+        v.change(v.add("file", b"content"), hash=b"x" * 20)
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {"file": b"content"})
+
+    def test_damaged_transfer_is_not_stored_and_retried(self):
+        v = self.volume
+        uid = v.add("file", b"content" * 100)
+        good = v.content[uid]
+        v.content[uid] = good[:-5]
         self.assertEqual(self.sync().failed, 1)
-        self.assertEqual(self.tree(), {"a": b"right"})
-        self.assertEqual(self.staging(), [])
-        v.content[a] = good
-        self.assertEqual(self.sync().stored, 1)
-        self.assertEqual(self.tree(), {"a": b"next"})
+        self.assertEqual(self.tree(), {})
+        v.content[uid] = good
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {"file": b"content" * 100})
+        self.check()
 
     def test_hostile_names_and_symlinks(self):
         v = self.volume

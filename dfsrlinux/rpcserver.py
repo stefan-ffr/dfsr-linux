@@ -25,11 +25,13 @@ FAULT_ACCESS_DENIED, FAULT_BAD_STUB = 0x5, 0x6F7
 FEATURES = bytes.fromhex("2c1cb76c12984045")
 MAX_REQUEST = 4 * 1024 * 1024
 MAX_PARTIAL = 16                # incomplete requests per connection
-MAX_CONNECTIONS = 200
-MAX_ANONYMOUS = 100             # of these not authenticated (yet)
-MAX_PER_ADDRESS = 32
-MAX_PER_PRINCIPAL = 32          # authenticated, from any address
-MAX_PER_NETWORK = 64            # not authenticated, per IPv6 /64
+# Windows opens a connection for every call that runs at the same time, more than
+# 32 while it catches up, and starts all over if one of them is refused.
+MAX_CONNECTIONS = 1000
+MAX_PER_PRINCIPAL = 300         # authenticated
+MAX_ANONYMOUS = 200             # not authenticated (yet)
+MAX_PER_ADDRESS = 100           # of these from one address
+MAX_PER_NETWORK = 150           # of these from one IPv6 /64
 IDLE_TIMEOUT = 24 * 3600        # waiting for changes can take long
 LOGIN_TIMEOUT = 30              # whole life of an unauthenticated connection
 SEND_TIMEOUT = 10
@@ -382,7 +384,7 @@ class Server:
             if (len(self._connections) >= MAX_CONNECTIONS
                     or len(anonymous) >= MAX_ANONYMOUS
                     or sum(c.address == new.address
-                           for c in self._connections) >= MAX_PER_ADDRESS
+                           for c in anonymous) >= MAX_PER_ADDRESS
                     or new.network and sum(c.network == new.network
                                            for c in anonymous)
                     >= MAX_PER_NETWORK):

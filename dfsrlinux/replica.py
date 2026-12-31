@@ -54,7 +54,11 @@ class Replica:
                 fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                              dir_fd=receiver._root_fd)
             else:
-                fd = receiver._open(uid, record, state)
+                try:
+                    fd = receiver._open(uid, record, state)
+                except (FileNotFoundError, NotADirectoryError) as e:
+                    # moved or deleted, the next scan will tell
+                    raise Busy("%s is not in its place" % update.name) from e
         try:
             if uid != receiver.root_uid and not same(fingerprint(fd), record.seen):
                 raise Busy("%s has changed" % update.name)

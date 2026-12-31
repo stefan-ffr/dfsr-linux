@@ -298,7 +298,7 @@ class ObjectWriter:
                 raise
             raise Unsupported("%s: %s" % (name, e)) from e
 
-    # --- after the hash was verified ---
+    # --- after everything was received ---
 
     def finish(self):
         self._finish_stream()

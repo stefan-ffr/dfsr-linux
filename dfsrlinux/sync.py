@@ -11,6 +11,7 @@ import fcntl
 import logging
 import os
 import queue
+import resource
 import signal
 import socket
 import sys
@@ -210,6 +211,10 @@ class Service:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ReceiveError("another instance is running") from None
+
+        # Two descriptors per connection of a partner, one per open file.
+        _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
         self.config = config = self.read_config()
         acls = SambaAcls(credentials(args.smb_conf)[0], args.share)

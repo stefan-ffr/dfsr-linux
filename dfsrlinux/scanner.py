@@ -209,10 +209,6 @@ class Scanner:
 
     def _scan(self):
         receiver, state = self._receiver, self._state
-        for name in os.listdir(receiver._staging_fd):
-            if name != "foreign":
-                raise ReceiveError("%s/%s is left over, synchronize first"
-                                   % (STAGING, name))
         if not os.path.samestat(os.stat(receiver.root),
                                 os.fstat(receiver._root_fd)):
             raise ReceiveError("%s was replaced" % receiver.root)
@@ -226,7 +222,13 @@ class Scanner:
             if record.state == PRESENT:
                 known[uid] = record
         version = state.version
-        missing = self._identify(entries, known)
+        # After an interruption objects can wait in the staging directory. They
+        # are not deleted, and the receiver takes care of them. It may need the
+        # result of this scan for that, so do not wait for it.
+        staged = receiver.staged()
+        missing = self._identify(entries, {
+            uid: record for uid, record in known.items()
+            if uid not in staged and not self._below(uid, staged, known)})
         changes, unsettled = [], []
         for entry in entries:
             parent = entry.parent.uid if entry.parent else receiver.root_uid

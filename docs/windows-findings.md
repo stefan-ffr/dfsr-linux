@@ -64,6 +64,21 @@ Debian 13 host joined with Samba 4.22.11.
   changed on both sides, both kept the version that is higher in the order of
   [MS-FRS2] 3.3.4.6.2.
 
+### Under load and with interruptions
+
+Both sides changed files at random for 100 seconds, three times, while the
+service on Linux was killed about ten times, connections were cut and the DFSR
+service was restarted twice. Both sides had the same files afterwards (up to 875
+objects compared by SHA-1). This needed two corrections:
+
+- Windows opens a connection for each concurrent call, more than 32 while it
+  catches up. If one is refused, it drops all of them and starts again.
+- After a rename on Windows the update still has the hash that the Linux server
+  announced, but the security descriptor that Windows sends can differ (it removes
+  duplicate ACEs). The hash does not match then. `dfsr-sync` accepts such files.
+
+After many failures Windows waits several minutes before it connects again.
+
 ## DFS namespaces
 
 - `dfsnd` reads both formats (`DomainV2`, `DomainV1`) as written by Windows.

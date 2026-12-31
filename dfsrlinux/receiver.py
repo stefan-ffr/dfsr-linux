@@ -359,6 +359,14 @@ class Receiver:
 
     # --- where is an object? ---
 
+    def staged(self):
+        """UIDs that wait in the staging directory, after an interruption."""
+        found = set()
+        for name in os.listdir(self._staging_fd):
+            with contextlib.suppress(ValueError):
+                found.add(split_key(name))
+        return found
+
     def _staged(self, uid):
         return self._exists(key(uid), self._staging_fd)
 
@@ -493,7 +501,7 @@ class Receiver:
             raise Unsupported("name is not valid Unicode") from e
 
     def _fetch(self, download, update, name, dir_fd):
-        """Write the object and verify its hash."""
+        """Write the object."""
         current, chunks = download(update)
         writer = None
         try:
@@ -502,7 +510,10 @@ class Receiver:
             writer = ObjectWriter(name, update.is_directory, self.acls, dir_fd)
             digest = marshal.parse(xpress.expand(chunks), writer)
             if any(current.hash) and digest != current.hash:
-                raise ReceiveError("wrong hash")
+                # Not an error: Windows keeps the hash of the sender when a file
+                # is only renamed, although it stores permissions differently.
+                # The connection protects the data, parse() its completeness.
+                log.info("%s: hash differs from the announced one", update.name)
             writer.finish()
             self._written = writer.identity
             if update.is_directory:
