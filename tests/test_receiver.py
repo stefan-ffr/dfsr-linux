@@ -1,0 +1,250 @@
+import logging
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+from uuid import uuid4
+
+from dfsrlinux import receiver
+from dfsrlinux.frstrans import Interval
+from tests.fakes import Volume
+
+
+class Crash(BaseException):
+    """Stands for a killed process: nothing may catch it."""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.root = os.path.join(self.dir, "root")
+        os.mkdir(self.root)
+        self.volume = Volume(uuid4())
+
+    def sync(self):
+        state = receiver.State(os.path.join(self.dir, "state"))
+        try:
+            result, _ = receiver.Receiver(
+                self.root, state, self.volume.folder).synchronize(self.volume, None)
+        finally:
+            state.close()
+        return result
+
+    def tree(self):
+        found = {}
+        for base, dirs, files in os.walk(self.root):
+            if receiver.STAGING in dirs:
+                dirs.remove(receiver.STAGING)
+            for name in dirs:
+                found[os.path.relpath(os.path.join(base, name), self.root)] = None
+            for name in files:
+                path = os.path.join(base, name)
+                with open(path, "rb") as f:
+                    found[os.path.relpath(path, self.root)] = f.read()
+        return found
+
+    def staging(self):
+        return os.listdir(os.path.join(self.root, receiver.STAGING))
+
+    def expected(self):
+        v = self.volume
+
+        def path(u):
+            if u.parent == v.root:
+                return u.name
+            return os.path.join(path(v.files[u.parent]), u.name)
+        return {path(u) for u in v.files.values() if u.present and u.uid != v.root}
+
+    def check(self):
+        self.assertEqual(set(self.tree()), self.expected())
+        self.assertEqual(self.staging(), [])
+
+
+class Receive(Base):
+    def test_content_and_metadata(self):
+        v = self.volume
+        d = v.add("Ordner Ä")
+        v.add("grüsse.txt", b"x" * 20000, d,
+              streams=[(":zusatz:$DATA", b"zweiter")], attributes=0x21)
+        self.assertEqual(self.sync().stored, 3)
+        path = os.path.join(self.root, "Ordner Ä", "grüsse.txt")
+        self.assertEqual(self.tree()["Ordner Ä/grüsse.txt"], b"x" * 20000)
+        self.assertEqual(os.getxattr(path, "user.DosStream.zusatz:$DATA"),
+                         b"zweiter\0")
+        self.assertEqual(os.getxattr(path, "user.DOSATTRIB")[12:16],
+                         b"\x21\0\0\0")
+        self.assertEqual(os.stat(path).st_mtime_ns, 1355526400 * 10 ** 9)
+        self.assertEqual(os.stat(os.path.dirname(path)).st_mtime_ns,
+                         1355526400 * 10 ** 9)
+        self.check()
+
+    def test_second_run_downloads_nothing(self):
+        self.volume.add("a", b"1")
+        self.sync()
+        before = self.volume.downloads
+        self.assertFalse(any(self.sync()))
+        self.assertEqual(self.volume.downloads, before)
+
+    def test_swap_reuse_move_and_delete(self):
+        v = self.volume
+        d1, d2 = v.add("d1"), v.add("d2")
+        a, b = v.add("a", b"A", d1), v.add("b", b"B", d1)
+        gone = v.add("gone", b"old")
+        self.sync()
+        v.change(a, name="b")
+        v.change(b, name="a")
+        v.delete(gone)
+        v.add("gone", b"new")
+        inner = v.add("inner", None, d2)
+        v.change(d1, parent_db=inner[0], parent_version=inner[1])
+        self.assertEqual(self.sync().failed, 0)
+        self.check()
+        self.assertEqual(self.tree()["d2/inner/d1/b"], b"A")
+        self.assertEqual(self.tree()["gone"], b"new")
+        v.delete(a), v.change(b, parent_db=v.root[0], parent_version=1)
+        v.delete(d1), v.delete(inner), v.delete(d2)
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {"a": b"B", "gone": b"new"})
+
+    def test_foreign_files_survive(self):
+        v = self.volume
+        d = v.add("d")
+        v.add("x", b"theirs", d)
+        self.sync()
+        with open(os.path.join(self.root, "y"), "w") as f:
+            f.write("mine")
+        with open(os.path.join(self.root, "d", "z"), "w") as f:
+            f.write("mine too")
+        v.add("y", b"theirs")
+        for uid, u in list(v.files.items()):
+            if u.name in ("d", "x"):
+                v.delete(uid)
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {"y": b"theirs"})
+        kept = os.path.join(self.root, receiver.STAGING, receiver.FOREIGN)
+        self.assertEqual(sorted(os.listdir(kept)), ["1-y", "1-z"])
+
+    def test_wrong_hash_is_not_stored_and_retried(self):
+        v = self.volume
+        a = v.add("a", b"right")
+        self.sync()
+        v.write(a, b"next")
+        good = v.content[a]
+        v.content[a] = good.replace(b"next", b"evil")
+        self.assertEqual(self.sync().failed, 1)
+        self.assertEqual(self.tree(), {"a": b"right"})
+        self.assertEqual(self.staging(), [])
+        v.content[a] = good
+        self.assertEqual(self.sync().stored, 1)
+        self.assertEqual(self.tree(), {"a": b"next"})
+
+    def test_hostile_names_and_symlinks(self):
+        v = self.volume
+        d = v.add("d")
+        self.sync()
+        outside = os.path.join(self.dir, "outside")
+        os.mkdir(outside)
+        os.rmdir(os.path.join(self.root, "d"))
+        os.symlink(outside, os.path.join(self.root, "d"))
+        v.add("f", b"x", d)
+        v.add("../up", b"x")
+        v.add("..", b"x")
+        v.add(receiver.STAGING, b"x")
+        result = self.sync()
+        self.assertEqual((result.failed, result.skipped), (1, 3))
+        self.assertEqual(os.listdir(outside), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "up")))
+
+    def test_skipped_directory_skips_children(self):
+        v = self.volume
+        d = v.add("ä" * 200)
+        v.add("child", b"x", d)
+        v.add("ok", b"y")
+        result = self.sync()
+        self.assertEqual((result.stored, result.skipped, result.failed), (2, 2, 0))
+        self.assertEqual(self.tree(), {"ok": b"y"})
+        v.change(d, name="short")
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree(), {"ok": b"y", "short": None,
+                                       "short/child": b"x"})
+        v.change(d, name="ä" * 200)  # must not lose the children
+        self.assertEqual(self.sync().failed, 1)
+        v.change(d, name="again")
+        self.assertEqual(self.sync().failed, 0)
+        self.assertEqual(self.tree()["again/child"], b"x")
+
+    def test_state_of_another_folder_is_refused(self):
+        self.sync()
+        self.volume = Volume(uuid4())
+        with self.assertRaises(receiver.ReceiveError):
+            self.sync()
+
+    def test_crash_at_every_step(self):
+        """Kill the process before each file system change and start again."""
+        step = 0
+        while True:
+            step += 1
+            self.setUp()
+            v = self.volume
+            d1, d2 = v.add("d1"), v.add("d2")
+            a, b = v.add("a", b"A", d1), v.add("b", b"B", d2)
+            v.add("c", b"C", d2)
+            self.sync()
+            v.change(a, name="b", parent_db=d2[0], parent_version=d2[1])
+            v.change(b, name="a", parent_db=d1[0], parent_version=d1[1])
+            v.change(d1, name="d2")
+            v.change(d2, name="d1")
+            v.delete(next(u for u, x in v.files.items() if x.name == "c"))
+            v.write(v.add("n", b"1", d1), b"2")
+
+            count = 0
+
+            def guard(original):
+                def call(*args, **kw):
+                    nonlocal count
+                    count += 1
+                    if count == step:
+                        raise Crash
+                    return original(*args, **kw)
+                return call
+
+            names = ("rename", "unlink", "rmdir", "mkdir", "utime")
+            with mock.patch.multiple(
+                    os, **{n: guard(getattr(os, n)) for n in names}), \
+                    mock.patch.object(receiver.State, "put",
+                                      guard(receiver.State.put)):
+                try:
+                    self.sync()
+                    finished = True
+                except Crash:
+                    finished = False
+            if finished:
+                break
+            self.assertEqual(self.sync().failed, 0, step)
+            self.check()
+            tree = self.tree()
+            self.assertEqual((tree["d1/b"], tree["d2/a"], tree["d2/n"]),
+                             (b"A", b"B", b"2"), step)
+            for name in ("d1", "d2"):
+                self.assertEqual(os.stat(os.path.join(self.root, name)).st_mtime,
+                                 1355526400, step)
+        self.assertGreater(step, 20)
+
+
+class Vectors(unittest.TestCase):
+    def test_subtract(self):
+        db, other = uuid4(), uuid4()
+        have = [Interval(db, 5, 10), Interval(db, 20, 30)]
+        self.assertEqual(
+            receiver.subtract([Interval(db, 0, 40), Interval(other, 1, 2)], have),
+            [Interval(db, 0, 5), Interval(db, 10, 20), Interval(db, 30, 40),
+             Interval(other, 1, 2)])
+        self.assertEqual(receiver.subtract(have, have), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

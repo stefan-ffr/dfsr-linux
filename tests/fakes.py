@@ -1,11 +1,12 @@
 """Builders for DFS metadata and an in-memory RPC server."""
 
+import hashlib
 import socket
 import struct
 import threading
 import uuid
 
-from dfsrlinux import dcerpc
+from dfsrlinux import dcerpc, frstrans
 
 
 def ustr(text):
@@ -171,3 +172,87 @@ class EndpointMapper:
         return (b"\0" * 20 + struct.pack("<IIIII", 1, 4, 0, 1, 3)
                 + struct.pack("<II", len(tower), len(tower))
                 + dcerpc.pad(tower, 4) + struct.pack("<I", 0))
+
+
+def marshaled(meta_size=0, content=None, attributes=0x20, security=b"",
+              streams=(), created=130000000000000000):
+    """Return (marshaled file, SHA-1 as DFS-R computes it)."""
+    meta = struct.pack("<I4x4QI4xH6xQ8x", 3, *[created] * 4, attributes, 0x8004,
+                       meta_size or len(content or b""))
+    flat = b""
+    if content is not None:
+        flat += struct.pack("<IIQI", 1, 0, len(content), 0) + content
+    for name, data in streams:
+        raw = name.encode("utf-16-le")
+        flat += struct.pack("<IIQI", 4, 0, len(data), len(raw)) + raw + data
+    out = struct.pack("<III", 1, len(meta), 1) + meta
+    if security:
+        out += struct.pack("<III", 6, len(security), 1) + security
+    if flat:
+        out += struct.pack("<III", 4, 0, 0) + flat
+    return out, hashlib.sha1(security + flat).digest()
+
+
+def frsx(data):
+    out = b"FRSX"
+    for i in range(0, len(data), 8192):
+        part = data[i:i + 8192]
+        out += b"XBLO" + struct.pack("<II", len(part), len(part)) + part
+    return out
+
+
+class Volume:
+    """A replicated folder on a simulated Windows partner."""
+
+    def __init__(self, folder):
+        self.folder, self.db, self.version = folder, uuid.uuid4(), 9
+        self.files, self.content, self.downloads = {}, {}, 0
+        self.root = (folder, 1)
+        self._put(self.root, self.root, "root", 0x10, None)
+
+    def _put(self, uid, parent, name, attributes, content, present=1, **kw):
+        self.version += 1
+        data, digest = marshaled(content=content, attributes=attributes, **kw)
+        self.content[uid] = frsx(data)
+        self.files[uid] = frstrans.Update(
+            present, 0, attributes, 0, self.version, 130000000000000000,
+            self.folder, digest, b"\0" * 16, *uid, self.db, self.version,
+            *parent, name, 0)
+        return uid
+
+    def add(self, name, content=None, parent=None, **kw):
+        """content None creates a directory."""
+        uid = (self.db, self.version + 1)
+        attributes = kw.pop("attributes", 0x10 if content is None else 0x20)
+        return self._put(uid, parent or self.root, name, attributes, content, **kw)
+
+    def change(self, uid, **fields):
+        self.version += 1
+        self.files[uid] = self.files[uid]._replace(
+            clock=self.version, gvsn_version=self.version, **fields)
+
+    def write(self, uid, content):
+        old = self.files[uid]
+        self._put(uid, old.parent, old.name, old.attributes, content)
+
+    def delete(self, uid):
+        self.change(uid, present=0)
+
+    def version_vector(self, connection, folder):
+        return self.version, [frstrans.Interval(self.db, 9, self.version)]
+
+    def updates(self, connection, folder, vector):
+        for u in sorted(self.files.values(),
+                        key=lambda u: (u.present, u.gvsn_version)):
+            if any(low < u.gvsn_version <= high for _, low, high in vector):
+                yield u
+
+    def download(self, connection, update):
+        self.downloads += 1
+        current = self.files[update.uid]
+
+        def chunks():
+            data = self.content[update.uid]
+            for i in range(0, len(data), 1000):
+                yield data[i:i + 1000]
+        return current, chunks()

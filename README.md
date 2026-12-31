@@ -15,15 +15,16 @@ This is an independent implementation from Microsoft's open specifications
 ([MS-FRS2], [MS-RDC], [MS-DFSNM], [MS-DFSC], [MS-BKUP], [MS-XCA]). It is not
 affiliated with Microsoft or the Samba team.
 
-> **Status: early development. It does not replicate files yet.** Opening
-> a DFS-R session works against Windows Server 2022, no other version has been
-> tried. Do not use it in production.
+> **Status: early development.** Receiving from Windows Server 2022 works in the
+> lab. Sending does not exist yet, so this is a one-way copy, not a full
+> replication partner. Do not use it in production.
 
 ## What exists
 
 | Part | Purpose | Tested |
 |---|---|---|
 | `dfsr-probe` | Opens a DFS-R connection to a partner: Kerberos, then CheckConnectivity, EstablishConnection, EstablishSession | against Windows Server 2022 in a Windows domain, and a simulated partner in a Samba AD |
+| `dfsr-receive` | Copies a partner's replicated folder and follows its changes: content, alternate data streams, NT ACLs, attributes, renames, deletions | against Windows Server 2022: about 1,800 objects compared from Windows, including after kills during the transfer |
 | `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
@@ -34,8 +35,8 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 ## Roadmap
 
 1. Namespaces: `dfsnd` with real clients (works, one deviation open)
-2. Connection (works) and version vector with a Windows partner
-3. Receive only: files, ACLs, alternate data streams
+2. Connection and version vector with a Windows partner (works)
+3. Receive only: files, ACLs, alternate data streams (works, see limits)
 4. Send, conflicts, deletions
 5. Remote Differential Compression
 6. Samba AD: create groups and namespaces without Windows tools, root referrals
@@ -51,6 +52,39 @@ domain; run as root to use its machine account, or pass `--ccache` with an exist
 python3 -m dfsrlinux.probe --dc dc1.example.test --partner fs1.example.test --group RG
 python3 -m dfsrlinux.dfsnd --dc dc1.example.test --map public=/srv/dfsroots/public --dry-run
 ```
+
+`dfsr-receive` writes into a directory that a Samba share serves:
+
+```sh
+python3 -m dfsrlinux.receive --dc dc1.example.test --partner fs1.example.test \
+    --group RG --folder data --target /srv/dfsr/data \
+    --state /var/lib/dfsr-linux/data.db --share data --watch
+```
+
+```ini
+[data]
+    path = /srv/dfsr/data
+    vfs objects = acl_xattr streams_xattr
+    veto files = /.dfsr-staging/
+    oplocks = no
+    level2 oplocks = no
+```
+
+The share must not allow clients to cache (`oplocks = no`, and globally
+`smb3 directory leases = no`): files are replaced below Samba, which cannot tell
+clients to drop their copy. Without these lines Windows clients were seen reading
+old content for as long as the test ran.
+
+Limits of `dfsr-receive`:
+
+- One direction. Local changes to replicated files are overwritten, and Windows
+  logs event 5008 because it cannot connect back.
+- The file system must hold NT ACLs and alternate data streams in extended
+  attributes. On ext4 that is about 4 KB per file. Files that do not fit, reparse
+  points and names longer than 255 bytes in UTF-8 are skipped with a warning.
+- Files are always downloaded completely, without RDC.
+- Files it does not know are never deleted. If one is in the way, it is moved to
+  `.dfsr-staging/foreign`.
 
 `dfsnd` only changes links and directories it created itself. If AD cannot be
 read completely, it changes nothing. A systemd unit is in `systemd/`.

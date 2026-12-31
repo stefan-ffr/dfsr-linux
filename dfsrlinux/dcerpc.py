@@ -254,7 +254,11 @@ class Connection:
             self._sock = socket.create_connection((host, port), timeout)
         except OSError as e:
             raise RpcError("%s port %d: %s" % (host, port, e)) from e
+        self._timeout = timeout
         self._sock.settimeout(timeout)
+        # Waiting for changes can take hours; notice a dead peer anyway.
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
         try:
             self._bind(interface)
         except BaseException:
@@ -263,6 +267,10 @@ class Connection:
 
     def close(self):
         self._sock.close()
+
+    def set_timeout(self, seconds=0):
+        """0 restores the initial value, None waits forever."""
+        self._sock.settimeout(self._timeout if seconds == 0 else seconds)
 
     def __enter__(self):
         return self

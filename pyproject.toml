@@ -13,6 +13,7 @@ dynamic = ["version"]
 
 [project.scripts]
 dfsr-probe = "dfsrlinux.probe:main"
+dfsr-receive = "dfsrlinux.receive:main"
 dfsnd = "dfsrlinux.dfsnd:main"
 
 [tool.setuptools]

@@ -1,0 +1,162 @@
+"""Write one received file with everything Samba needs to serve it.
+
+All work happens on a path inside the private staging directory; the caller
+renames the finished object into place.
+"""
+
+import errno
+import os
+import struct
+
+DIRECTORY, SPARSE, REPARSE_POINT = 0x10, 0x200, 0x400
+# readonly, hidden, system, archive, not content indexed
+KEPT_ATTRIBUTES = 0x1 | 0x2 | 0x4 | 0x20 | 0x2000
+EPOCH = 116444736000000000  # 1970 as FILETIME
+SELF_RELATIVE = 0x8000
+
+
+class Unsupported(Exception):
+    """This object cannot be stored here; retrying does not help."""
+
+
+def to_ns(filetime):
+    return (filetime - EPOCH) * 100
+
+
+def dos_attributes(attributes, created):
+    """Samba's user.DOSATTRIB, version 5 (librpc/idl/xattr.idl)."""
+    return struct.pack("<2xHIIIQ", 5, 5, 0x11, attributes, created)
+
+
+class SambaAcls:
+    """Sets NT ACLs through the VFS modules of a configured share."""
+
+    def __init__(self, lp, share):
+        from samba.auth_util import system_session_unix
+        if share not in lp.services():
+            raise ValueError("share %s is not in smb.conf" % share)
+        # smbd's functions use source3's own copy of the configuration
+        from samba.samba3 import param as s3param
+        s3param.get_context().load(lp.configfile)
+        self._share = share
+        self._session = system_session_unix()
+
+    def apply(self, path, descriptor, control):
+        from samba.dcerpc import security
+        from samba.ndr import ndr_unpack
+        from samba.samba3 import smbd
+        sd = ndr_unpack(security.descriptor, descriptor)
+        sd.type = control | SELF_RELATIVE
+        info = (security.SECINFO_OWNER | security.SECINFO_GROUP
+                | security.SECINFO_DACL)
+        if sd.sacl is not None:
+            info |= security.SECINFO_SACL
+        else:
+            sd.type &= ~(security.SEC_DESC_SACL_PRESENT
+                         | security.SEC_DESC_SACL_AUTO_INHERITED)
+        smbd.set_nt_acl(path, info, sd, self._session, service=self._share)
+
+
+class ObjectWriter:
+    """Sink for marshal.parse()."""
+
+    def __init__(self, path, is_directory, acls=None):
+        self.path = path
+        self._acls = acls
+        self._directory = is_directory
+        self._meta = self._descriptor = None
+        self._stream = None      # name of the open alternate stream
+        self._content = b""      # its data
+        self._offset = 0
+        flags = os.O_CLOEXEC | os.O_NOFOLLOW
+        if is_directory:
+            self._fd = os.open(path, flags | os.O_RDONLY | os.O_DIRECTORY)
+        else:
+            self._fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                               0o600)
+
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    # --- marshal sink ---
+
+    def metadata(self, meta):
+        if bool(meta.attributes & DIRECTORY) != self._directory:
+            raise ValueError("file type differs from the update")
+        self._meta = meta
+
+    def compression(self, data):
+        pass  # NTFS compression has no meaning here
+
+    def reparse(self, data):
+        raise Unsupported("reparse point")
+
+    def security(self, data):
+        self._descriptor = data
+
+    def stream(self, name, attributes, size):
+        self._finish_stream()
+        if name is None:
+            if self._directory:
+                raise ValueError("directory with file content")
+            self._offset = 0
+            return
+        parts = name.split(":")
+        if len(parts) != 3 or parts[0] or not parts[1] or parts[2] != "$DATA":
+            raise Unsupported("stream %r" % name)
+        if size > 65536:
+            raise Unsupported("stream %r is larger than an xattr can be" % name)
+        self._stream = parts[1]
+
+    def sparse(self, offset):
+        if self._stream is not None:
+            raise Unsupported("sparse alternate stream")
+        self._offset = offset
+
+    def data(self, data):
+        if self._stream is not None:
+            self._content += data
+            return
+        view = memoryview(data)
+        while view:
+            count = os.pwrite(self._fd, view, self._offset)
+            self._offset += count
+            view = view[count:]
+
+    def _finish_stream(self):
+        if self._stream is not None:
+            # vfs_streams_xattr stores a trailing NUL
+            self._xattr("user.DosStream.%s:$DATA" % self._stream,
+                        self._content + b"\0")
+        self._stream, self._content = None, b""
+
+    def _xattr(self, name, value):
+        try:
+            os.setxattr(self._fd, name, value)
+        except (OSError, UnicodeEncodeError) as e:
+            if getattr(e, "errno", None) in (errno.EIO, errno.EDQUOT):
+                raise
+            raise Unsupported("%s: %s" % (name, e)) from e
+
+    # --- after the hash was verified ---
+
+    def finish(self):
+        self._finish_stream()
+        meta = self._meta
+        if meta is None:
+            raise ValueError("no metadata received")
+        if not self._directory:
+            os.ftruncate(self._fd, meta.size)
+        if self._acls and self._descriptor:
+            self._acls.apply(self.path, self._descriptor, meta.sd_control)
+        attributes = meta.attributes & KEPT_ATTRIBUTES
+        attributes |= DIRECTORY if self._directory else 0
+        self._xattr("user.DOSATTRIB", dos_attributes(attributes, meta.created))
+        os.utime(self._fd, ns=self.times)
+        os.fsync(self._fd)
+
+    @property
+    def times(self):
+        return to_ns(self._meta.accessed), to_ns(self._meta.written)

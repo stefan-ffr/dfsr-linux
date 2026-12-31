@@ -7,7 +7,7 @@ Debian 13 host joined with Samba 4.22.11.
 
 - **A Linux host can open a DFS-R session.** `fs1` logs
   `SERVER_EstablishSession Established a replicated folder session` in
-  `C:\Windows\debug\Dfsr*.log`. No file data has been transferred yet.
+  `C:\Windows\debug\Dfsr*.log`.
 - `Add-DfsrMember` and `Add-DfsrConnection` accept a computer without the DFS-R
   service. A member without a folder (membership) can still open a session.
 - The connection object lies below the *receiving* member, `fromServer` names
@@ -19,6 +19,19 @@ Debian 13 host joined with Samba 4.22.11.
 - After a connection from the Linux host, `fs1` immediately tries to connect
   back, first with the DNS name, then with the short name. This fails with event
   5008 as long as there is no server side.
+
+- The version vector can be fetched without a second outstanding call: Windows
+  keeps the answer of RequestVersionVector until AsyncPoll asks for it.
+- RequestUpdates returns the replicated folder itself as an update (UID version
+  1), with its own ACL.
+- With `hashRequested` the SHA-1 hash in every update matched what
+  [MS-FRS2] 3.2.4.1.14.1 describes, for all files tested. Enumerations are 16
+  bits wide on the wire.
+- When there are more than 256 updates, all live files are listed again after
+  the tombstones, as the state machine in 3.3.4.6.1 implies.
+- A change reached the Linux host after 0.1 to 5 seconds.
+- The security descriptor of a file is sent as stored. `Get-Acl` may display
+  inherited entries that are not stored; `smbcacls` shows the stored form.
 
 ## DFS namespaces
 
