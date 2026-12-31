@@ -26,7 +26,7 @@ affiliated with Microsoft or the Samba team.
 | `dfsr-receive` | Copies a partner's replicated folder and follows its changes: content, alternate data streams, NT ACLs, attributes, renames, deletions | against Windows Server 2022: about 1,800 objects compared from Windows, including after kills during the transfer |
 | `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
-| `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with one Windows Server 2022: create, change, rename, move, delete on both sides, the same file or name changed on both sides |
+| `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with two Windows Server 2022 in a full mesh: create, change, rename, move, delete, conflicts on all three servers, also while the service is killed repeatedly |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
@@ -37,7 +37,7 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 1. Namespaces: `dfsnd` with real clients (works, one deviation open)
 2. Connection and version vector with a Windows partner (works)
 3. Receive only: files, ACLs, alternate data streams (works, see limits)
-4. Send, detect local changes, conflicts, deletions (works with one partner)
+4. Send, detect local changes, conflicts, deletions (works with two partners)
 5. Remote Differential Compression
 6. Samba AD: create groups and namespaces without Windows tools, root referrals
    from Samba DCs, SYSVOL replication
@@ -75,7 +75,8 @@ The share must not allow clients to cache (`oplocks = no`, and globally
 clients to drop their copy. Without these lines Windows clients were seen reading
 old content for as long as the test ran.
 
-`dfsr-sync` takes the same arguments without `--watch` and replaces
+`dfsr-sync` takes the same arguments without `--watch` (`--partner` can be
+repeated) and replaces
 `dfsr-receive`; it needs `--share`, root, port 135 and a keytab with the
 `host/` principals of the machine account (`sync machine password to keytab` in
 `smb.conf`). It continues with an existing state file. A first run copies from a
@@ -93,7 +94,7 @@ Limits of `dfsr-sync`:
 - Files created directly on Linux have Unix owners that Windows cannot resolve.
   Files created through Samba are not affected.
 - `.dfsr-staging/foreign` is never emptied.
-- Tested with a single partner and little data. Do not use it for data you need.
+- Tested with little data and for hours, not weeks. Do not use it for data you need.
 
 Limits of `dfsr-receive`:
 

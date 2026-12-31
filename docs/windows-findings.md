@@ -78,6 +78,16 @@ objects compared by SHA-1). This needed two corrections:
   duplicate ACEs). The hash does not match then. `dfsr-sync` accepts such files,
   but checks that size, content and permissions are complete.
 
+### Three servers
+
+Two Windows servers and one Linux server, each connected to both others, changed
+the same directory at the same time with the same interruptions: 427 objects,
+identical on all three. A file written on all three within two seconds ended with
+the same content everywhere.
+
+A disabled connection is noticed within five minutes. The service then restarts
+and refuses that partner.
+
 ### Deletions
 
 - Tombstones of entries must have lower versions than the one of their directory.
