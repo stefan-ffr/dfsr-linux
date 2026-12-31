@@ -12,7 +12,8 @@ import socket
 import sys
 
 from . import adconfig, frstrans
-from .directory import Directory, DirectoryError, credentials, ticket_cache
+from .directory import (
+    Directory, DirectoryError, DomainControllers, ticket_cache)
 from .filestore import SambaAcls
 from .probe import choose_connection
 from .receiver import ReceiveError, Receiver, State
@@ -23,8 +24,9 @@ log = logging.getLogger("dfsr-receive")
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-receive", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, action="append",
-                   help="domain controller (FQDN), repeat for fallbacks")
+    p.add_argument("--dc", action="append",
+                   help="use only this domain controller (FQDN, repeatable) "
+                        "instead of those in DNS")
     p.add_argument("--partner", required=True, help="DFS-R partner (FQDN)")
     p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
     p.add_argument("--group", required=True, help="replication group")
@@ -70,11 +72,12 @@ def run(args):
     except BlockingIOError:
         raise ReceiveError("another instance is running") from None
 
-    lp, creds = credentials(args.smb_conf, args.ccache)
+    controllers = DomainControllers(args.dc)
+    dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
     acls = SambaAcls(lp, args.share) if args.share else None
     with ticket_cache(lp, creds, args.ccache) as ccache:
         partnership = adconfig.read_partnership(
-            Directory.open(args.dc, lp, creds), args.group, args.host, args.partner)
+            Directory(dc, lp, creds), args.group, args.host, args.partner)
         connection = choose_connection(partnership)
         folder = next((f for f in partnership.folders
                        if f.name.lower() == args.folder.lower()), None)

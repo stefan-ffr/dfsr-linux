@@ -14,7 +14,7 @@ import socket
 import sys
 import threading
 
-from .directory import Directory, DirectoryError, credentials
+from .directory import Directory, DirectoryError, DomainControllers
 from .linktree import LinkTree
 from .namespaces import read_namespace
 
@@ -73,8 +73,9 @@ def sync_once(directory, maps, state_dir, host, dry_run=False):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsnd", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, action="append",
-                   help="domain controller (FQDN), repeat for fallbacks")
+    p.add_argument("--dc", action="append",
+                   help="use only this domain controller (FQDN, repeatable) "
+                        "instead of those in DNS")
     p.add_argument("--map", required=True, action="append", type=parse_map,
                    metavar="NAMESPACE=DIR", dest="maps")
     p.add_argument("--state-dir", default="/var/lib/dfsnd")
@@ -99,11 +100,12 @@ def main(argv=None):
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
 
+    controllers = DomainControllers(args.dc)
     while True:
         # A new connection per run: tickets expire and DCs restart.
         try:
-            lp, creds = credentials(args.smb_conf, args.ccache)
-            ok = sync_once(Directory.open(args.dc, lp, creds), args.maps,
+            dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
+            ok = sync_once(Directory(dc, lp, creds), args.maps,
                            args.state_dir, args.host, args.dry_run)
         except (DirectoryError, RuntimeError, OSError) as e:
             log.error("%s; links unchanged", e)

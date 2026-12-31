@@ -12,7 +12,8 @@ import sys
 import uuid
 
 from . import adconfig
-from .directory import Directory, DirectoryError, credentials, escape_filter
+from .directory import (
+    Directory, DirectoryError, DomainControllers, escape_filter)
 
 ALWAYS = b"\xff" * 336  # replicate in every quarter of an hour of the week
 FILE_FILTER = "~*, *.bak, *.tmp"  # the default of the Windows tools
@@ -314,8 +315,9 @@ def folder_path(text):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-admin", description=__doc__)
-    p.add_argument("--dc", required=True, action="append",
-                   help="domain controller (FQDN), repeat for fallbacks")
+    p.add_argument("--dc", action="append",
+                   help="use only this domain controller (FQDN, repeatable) "
+                        "instead of those in DNS")
     p.add_argument("--ccache", default=os.environ.get("KRB5CCNAME")
                    or "FILE:/tmp/krb5cc_%d" % os.getuid(),
                    help="Kerberos ticket of a domain administrator (kinit)")
@@ -348,9 +350,10 @@ def main(argv=None):
                        help="confirm the removal")
     args = p.parse_args(argv)
 
+    controllers = DomainControllers(args.dc)
     try:
-        lp, creds = credentials(args.smb_conf, args.ccache)
-        admin = Admin(WritableDirectory.open(args.dc, lp, creds))
+        dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
+        admin = Admin(WritableDirectory(dc, lp, creds))
         if args.command == "show":
             admin.show(args.group)
         elif args.command == "create-group":

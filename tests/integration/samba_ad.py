@@ -11,6 +11,7 @@ import sys
 import time
 import unittest
 import uuid
+from unittest import mock
 
 import ldb
 from samba.auth import system_session
@@ -18,8 +19,9 @@ from samba.credentials import Credentials
 from samba.param import LoadParm
 from samba.samdb import SamDB
 
-from dfsrlinux import admin, adconfig, dcerpc, dfsnd, frstrans, probe, rpcserver
-from dfsrlinux.directory import Directory, DirectoryError, credentials, ticket_cache
+from dfsrlinux import adconfig, admin, dcerpc, dfsnd, directory, frstrans, probe, rpcserver
+from dfsrlinux.directory import (
+    Directory, DirectoryError, DomainControllers, credentials, ticket_cache)
 from dfsrlinux.namespaces import read_namespace
 from tests.fakes import (FrsServer, RpcServer, pkt, pkt_element, pkt_target, target_xml)
 
@@ -247,12 +249,38 @@ class SambaAD(unittest.TestCase):
             self.assertIn("SYSVOL", self.run_admin(*args, code=1))
         self.assertEqual(self.count(everything), before)
 
-    def test_second_domain_controller(self):
-        servers = ["missing.dfsrlab.test", DC]
-        self.assertEqual(Directory.open(servers, self.lp, self.creds).base_dn,
-                         self.directory.base_dn)
-        with self.assertRaisesRegex(DirectoryError, "missing"):
-            Directory.open(servers[:1], self.lp, self.creds)
+    def test_kerberos_uses_the_reachable_controller(self):
+        original = os.environ["KRB5_CONFIG"]
+        self.addCleanup(os.environ.__setitem__, "KRB5_CONFIG", original)
+        # Without a KDC of its own, only the generated part can be the source.
+        with open(WORK + "/empty.conf", "w") as f:
+            f.write("[libdefaults]\ndns_lookup_kdc = false\nrdns = false\n")
+        os.environ["KRB5_CONFIG"] = WORK + "/empty.conf"
+        controllers = DomainControllers(["fs1.dfsrlab.test", DC])
+        self.assertEqual(controllers.choose(self.lp), DC)
+        creds = Credentials()
+        creds.guess(self.lp)
+        creds.set_username("DEB1$")
+        creds.set_password(PASSWORD)
+        creds.set_realm("DFSRLAB.TEST")
+        with ticket_cache(self.lp, creds):
+            Directory(DC, self.lp, creds)
+        with self.assertRaisesRegex(DirectoryError, "no domain controller answers"):
+            DomainControllers(["fs1.dfsrlab.test"]).choose(self.lp)
+
+    def test_domain_controllers_from_dns(self):
+        records = {
+            "_ldap._tcp.dc._msdcs.dfsrlab.test": ["fs1.dfsrlab.test", DC],
+            "_ldap._tcp.Default-First-Site-Name._sites.dc._msdcs.dfsrlab.test":
+                [DC]}
+        original = os.environ["KRB5_CONFIG"]
+        self.addCleanup(os.environ.__setitem__, "KRB5_CONFIG", original)
+        controllers = DomainControllers()
+        with mock.patch.object(directory, "_srv", side_effect=records.get):
+            self.assertEqual(controllers.choose(self.lp), DC)
+        self.assertEqual(controllers._known, [DC, "fs1.dfsrlab.test"])
+        with mock.patch.object(directory, "_srv", side_effect=DirectoryError):
+            self.assertEqual(controllers.choose(self.lp), DC)  # still known
 
     def test_namespaces(self):
         new = read_namespace(self.directory, "NEW")

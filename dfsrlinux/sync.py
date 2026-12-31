@@ -19,7 +19,9 @@ import threading
 import time
 
 from . import adconfig, dcerpc, frstrans, rpcserver, server
-from .directory import Directory, DirectoryError, credentials, ticket_cache
+from .directory import (
+    Directory, DirectoryError, DomainControllers, load_smb_conf,
+    ticket_cache)
 from .filestore import SambaAcls
 from .receiver import ReceiveError, Receiver, State
 from .replica import Replica
@@ -38,8 +40,9 @@ Config = collections.namedtuple("Config", "group folder inbound partners")
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-sync", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, action="append",
-                   help="domain controller (FQDN), repeat for fallbacks")
+    p.add_argument("--dc", action="append",
+                   help="use only this domain controller (FQDN, repeatable) "
+                        "instead of those in DNS")
     p.add_argument("--partner", required=True, action="append",
                    help="DFS-R partner (FQDN), can be repeated")
     p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
@@ -79,22 +82,23 @@ class Service:
         self.args = args
         self._end = queue.SimpleQueue()  # the first entry ends the service
         self._directory_lock = threading.Lock()
+        self._controllers = DomainControllers(args.dc) if args else None
 
     # --- Active Directory ---
 
     def _login(self):
-        lp, creds = credentials(self.args.smb_conf)
-        return lp, ticket_cache(lp, creds), creds
+        dc, lp, creds = self._controllers.login(self.args.smb_conf)
+        return lp, ticket_cache(lp, creds), creds, dc
 
     def read_config(self):
         """inbound: {partner: connection}, partners: see server.Handler"""
         args = self.args
         with self._directory_lock:
-            lp, tickets, creds = self._login()
+            lp, tickets, creds, dc = self._login()
             realm = lp.get("realm").upper()
             inbound, partners, found = {}, {}, None
             with tickets:
-                directory = Directory.open(args.dc, lp, creds)
+                directory = Directory(dc, lp, creds)
                 for host in args.partner:
                     try:
                         found = adconfig.read_partnership(
@@ -144,7 +148,7 @@ class Service:
 
     def _receive_from(self, receiver, host, connection):
         with self._directory_lock:
-            _, tickets, _ = self._login()
+            _, tickets, _, _ = self._login()
             with tickets as ccache:
                 transport = frstrans.connect(host, ccache,
                                              timeout=self.args.timeout)
@@ -218,7 +222,7 @@ class Service:
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
         self.config = config = self.read_config()
-        acls = SambaAcls(credentials(args.smb_conf)[0], args.share)
+        acls = SambaAcls(load_smb_conf(args.smb_conf), args.share)
         receiver = Receiver(target, State(args.state), config.folder, acls)
         handler = server.Handler(
             config.partners, {config.folder: (config.group, Replica(receiver))})

@@ -46,18 +46,18 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 ## Usage
 
 Requires Python 3.11, and on Debian `python3-samba`, `samba-dsdb-modules`
-(Samba's LDAP client) and `python3-gssapi`. The host must be joined to the
+(Samba's LDAP client), `python3-dnspython` and `python3-gssapi`. The host must be joined to the
 domain; run as root to use its machine account, or pass `--ccache` with an existing Kerberos ticket.
 
 ```sh
-python3 -m dfsrlinux.probe --dc dc1.example.test --partner fs1.example.test --group RG
-python3 -m dfsrlinux.dfsnd --dc dc1.example.test --map public=/srv/dfsroots/public --dry-run
+python3 -m dfsrlinux.probe --partner fs1.example.test --group RG
+python3 -m dfsrlinux.dfsnd --map public=/srv/dfsroots/public --dry-run
 ```
 
 `dfsr-receive` writes into a directory that a Samba share serves:
 
 ```sh
-python3 -m dfsrlinux.receive --dc dc1.example.test --partner fs1.example.test \
+python3 -m dfsrlinux.receive --partner fs1.example.test \
     --group RG --folder data --target /srv/dfsr/data \
     --state /var/lib/dfsr-linux/data.db --share data --watch
 ```
@@ -85,18 +85,18 @@ partner before local files are looked at; files that are already there but not o
 the partner are then sent, others with the same name are moved to
 `.dfsr-staging/foreign`. The same happens to the losing side of a conflict.
 
-All commands accept `--dc` more than once and use the first domain controller that
-answers.
+The domain controllers come from DNS, those of the own site first, and the first
+one that answers is used. `--dc` (repeatable) replaces the list.
 
 `dfsr-admin` sets up the group in AD, with the ticket of a domain administrator:
 
 ```sh
 kinit Administrator
-dfsr-admin --dc dc1.example.test create-group RG --folder data
-dfsr-admin --dc dc1.example.test add-member RG linux1
-dfsr-admin --dc dc1.example.test add-member RG fs1 --path 'data=D:\Data'   # Windows
-dfsr-admin --dc dc1.example.test connect RG       # everyone with everyone
-dfsr-admin --dc dc1.example.test show RG
+dfsr-admin create-group RG --folder data
+dfsr-admin add-member RG linux1
+dfsr-admin add-member RG fs1 --path 'data=D:\Data'   # Windows
+dfsr-admin connect RG       # everyone with everyone
+dfsr-admin show RG
 ```
 
 Commands can be repeated; they only add what is missing. In a new group exactly

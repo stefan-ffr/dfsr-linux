@@ -14,7 +14,8 @@ import sys
 from uuid import UUID
 
 from . import adconfig, frstrans
-from .directory import Directory, DirectoryError, credentials, ticket_cache
+from .directory import (
+    Directory, DirectoryError, DomainControllers, ticket_cache)
 
 
 class Report:
@@ -97,8 +98,9 @@ def choose_connection(partnership, wanted=None):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-probe", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", required=True, action="append",
-                   help="domain controller (FQDN), repeat for fallbacks")
+    p.add_argument("--dc", action="append",
+                   help="use only this domain controller (FQDN, repeatable) "
+                        "instead of those in DNS")
     p.add_argument("--partner", required=True,
                    help="DFS-R partner, FQDN as in its Kerberos principal")
     p.add_argument("--group", required=True, help="replication group name")
@@ -120,21 +122,23 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     report = Report(args.json)
+    controllers = DomainControllers(args.dc)
     with contextlib.ExitStack() as stack:
         try:
-            lp, creds = credentials(args.smb_conf, args.ccache)
+            dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
+            report.add("Domain controller", True, dc)
             ccache = stack.enter_context(ticket_cache(lp, creds, args.ccache))
-        except (RuntimeError, OSError) as e:
+        except (DirectoryError, RuntimeError, OSError) as e:
             report.add("Credentials", False, _describe(e))
         else:
-            probe(report, args, lp, creds, ccache)
+            probe(report, args, dc, lp, creds, ccache)
     return report.finish()
 
 
-def probe(report, args, lp, creds, ccache):
+def probe(report, args, dc, lp, creds, ccache):
     try:
         partnership = adconfig.read_partnership(
-            Directory.open(args.dc, lp, creds), args.group, args.host, args.partner)
+            Directory(dc, lp, creds), args.group, args.host, args.partner)
         connection = choose_connection(partnership, args.connection)
     except (DirectoryError, RuntimeError) as e:
         report.add("AD configuration", False, _describe(e))

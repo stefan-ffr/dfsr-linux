@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-# DFSND_ARGS="--dc dc1.dfsrlab.test --map public=/srv/dfsroots/public"
+# DFSND_ARGS="--map public=/srv/dfsroots/public"
 EnvironmentFile=/etc/default/dfsnd
 ExecStart=/usr/bin/python3 -m dfsrlinux.dfsnd $DFSND_ARGS
 Environment=PYTHONPATH=/opt/dfsr-linux
