@@ -4,6 +4,7 @@ One thread reads each TCP connection. A handler gets Call objects and answers
 them at once or later from any thread, which AsyncPoll needs.
 """
 
+import collections
 import itertools
 import logging
 import socket
@@ -22,8 +23,12 @@ FAULT_ACCESS_DENIED, FAULT_BAD_STUB = 0x5, 0x6F7
 # "Bind time feature negotiation" ([MS-RPCE] 3.3.1.5.3) hides in a syntax UUID.
 FEATURES = bytes.fromhex("2c1cb76c12984045")
 MAX_REQUEST = 4 * 1024 * 1024
+MAX_PARTIAL = 16                # incomplete requests per connection
 MAX_CONNECTIONS = 200
-IDLE_TIMEOUT = 24 * 3600
+MAX_PER_ADDRESS = 32
+IDLE_TIMEOUT = 24 * 3600        # waiting for changes can take long
+LOGIN_TIMEOUT = 30              # whole life of an unauthenticated connection
+SEND_TIMEOUT = 10
 
 log = logging.getLogger("dfsr-rpc")
 _groups = itertools.count(0x5000)
@@ -89,6 +94,9 @@ class Call:
 class _Connection:
     def __init__(self, server, sock):
         self._server, self._sock = server, sock
+        # Same socket with its own timeout: nobody waits for a slow reader.
+        self._out = sock.dup()
+        self._out.settimeout(SEND_TIMEOUT)
         self._security = None
         self._ready = server.keytab is None
         self._send_lock = threading.Lock()
@@ -100,6 +108,13 @@ class _Connection:
     @property
     def peer(self):
         return self._security.peer if self._security and self._ready else None
+
+    @property
+    def authenticated(self):
+        return self._security is not None and self._ready
+
+    def close(self):
+        self._out.close()
 
     def serve(self):
         while True:
@@ -120,9 +135,11 @@ class _Connection:
 
     def _send(self, data):
         try:
-            self._sock.sendall(data)
+            self._out.sendall(data)
             return True
         except OSError:
+            # After an incomplete PDU the connection is of no use.
+            _shutdown(self._sock)
             return False
 
     # --- bind and authentication ---
@@ -213,7 +230,9 @@ class _Connection:
         stub = dcerpc.open_pdu(self._security, pdu,
                                40 if pdu.flags & OBJECT else 24)
         if pdu.flags & FIRST:
-            self._partial[pdu.call_id] = b""
+            self._partial[pdu.call_id] = bytearray()
+            if len(self._partial) > MAX_PARTIAL:
+                raise dcerpc.RpcError("too many incomplete requests")
         if pdu.call_id not in self._partial:
             raise dcerpc.RpcError("fragment without a beginning")
         self._partial[pdu.call_id] += stub
@@ -221,7 +240,7 @@ class _Connection:
             raise dcerpc.RpcError("request too large")
         if not pdu.flags & LAST:
             return
-        stub, trailer = split_trailer(self._partial.pop(pdu.call_id))
+        stub, trailer = split_trailer(bytes(self._partial.pop(pdu.call_id)))
         call = Call(self, pdu, opnum, stub)
         if context not in self._contexts:
             call.fault(FAULT_UNKNOWN_IF)
@@ -285,6 +304,13 @@ class _Connection:
                 struct.pack("<IHBxII", 0, context, 0, status, 0)))
 
 
+def _shutdown(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed
+
+
 class Server:
     """Listens on one port for one interface. keytab=None means that clients
     are not authenticated, which is meant for the endpoint mapper only."""
@@ -298,7 +324,8 @@ class Server:
             (address, port), family=family,
             dualstack_ipv6=address == "::" and socket.has_dualstack_ipv6())
         self.port = self._sock.getsockname()[1]
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._lock = threading.Lock()
+        self._addresses = collections.Counter()
         threading.Thread(target=self._accept, daemon=True).start()
 
     def close(self):
@@ -311,7 +338,12 @@ class Server:
                 sock, address = self._sock.accept()
             except OSError:
                 return
-            if not self._slots.acquire(blocking=False):
+            with self._lock:
+                full = (self._addresses.total() >= MAX_CONNECTIONS
+                        or self._addresses[address[0]] >= MAX_PER_ADDRESS)
+                if not full:
+                    self._addresses[address[0]] += 1
+            if full:
                 log.warning("too many connections, refused %s", address[0])
                 sock.close()
                 continue
@@ -324,13 +356,29 @@ class Server:
                 sock.settimeout(IDLE_TIMEOUT)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-                _Connection(self, sock).serve()
+                connection = _Connection(self, sock)
+
+                def expire():
+                    if not connection.authenticated:
+                        _shutdown(sock)
+
+                timer = threading.Timer(LOGIN_TIMEOUT, expire)
+                timer.daemon = True
+                timer.start()
+                try:
+                    connection.serve()
+                finally:
+                    timer.cancel()
+                    connection.close()
         except (dcerpc.RpcError, OSError) as e:
             log.info("%s: %s", address, e)
         except Exception:
             log.exception("%s: connection dropped", address)
         finally:
-            self._slots.release()
+            with self._lock:
+                self._addresses[address] -= 1
+                if not self._addresses[address]:
+                    del self._addresses[address]
 
 
 class EndpointMapper:

@@ -1,6 +1,8 @@
+import socket
 import struct
 import threading
 import unittest
+from unittest import mock
 from uuid import uuid4
 
 from dfsrlinux import dcerpc, frstrans, rpcserver, server, spnego
@@ -90,6 +92,51 @@ class VerificationTrailer(unittest.TestCase):
                     conn.request(0, b"abcd" + trailer(bad))
 
 
+class Limits(unittest.TestCase):
+    INTERFACE = (uuid4(), 1)
+
+    def serve(self):
+        class Echo:
+            def handle(self, call):
+                call.reply(call.stub)
+
+        s = rpcserver.Server(self.INTERFACE, Echo(), "127.0.0.1")
+        self.addCleanup(s.close)
+        return s
+
+    def test_incomplete_requests(self):
+        with dcerpc.Connection("127.0.0.1", self.serve().port, self.INTERFACE,
+                               timeout=5) as conn:
+            for i in range(rpcserver.MAX_PARTIAL + 1):
+                conn._sock.sendall(dcerpc.build_pdu(
+                    dcerpc.REQUEST, dcerpc.FIRST, 100 + i,
+                    struct.pack("<IHH", 0, 0, 0)))
+            self.assertEqual(conn._sock.recv(1), b"")
+
+    def test_silent_client_is_dropped(self):
+        with mock.patch.object(rpcserver, "LOGIN_TIMEOUT", 0.2):
+            with socket.create_connection(("127.0.0.1", self.serve().port),
+                                          timeout=5) as sock:
+                self.assertEqual(sock.recv(1), b"")
+
+    def test_connections_per_address(self):
+        with mock.patch.object(rpcserver, "MAX_PER_ADDRESS", 1):
+            port = self.serve().port
+            with dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5):
+                with self.assertRaises(dcerpc.RpcError):
+                    dcerpc.Connection("127.0.0.1", port, self.INTERFACE, timeout=5)
+
+    def test_client_that_does_not_read(self):
+        with mock.patch.object(rpcserver, "SEND_TIMEOUT", 0.3):
+            with dcerpc.Connection("127.0.0.1", self.serve().port,
+                                   self.INTERFACE, timeout=5) as conn:
+                pdu = dcerpc.build_pdu(dcerpc.REQUEST, 3, 9, struct.pack(
+                    "<IHH", 4000, 0, 0) + b"x" * 4000)
+                with self.assertRaises(OSError):
+                    for _ in range(20000):
+                        conn._sock.sendall(pdu)
+
+
 class Source:
     """Volume as the server sees a folder."""
 
@@ -120,7 +167,7 @@ class FrsServer(unittest.TestCase):
         self.source = Source(self.volume)
         # without a keytab clients have no name
         self.handler = server.Handler({self.conn: (self.group, "")},
-                                      {folder: self.source})
+                                      {folder: (self.group, self.source)})
         self.server = rpcserver.Server(frstrans.INTERFACE, self.handler,
                                        "127.0.0.1")
         self.addCleanup(self.server.close)
@@ -195,6 +242,20 @@ class FrsServer(unittest.TestCase):
         self.refused(2, client.download, self.conn,
                      self.volume.files[uid]._replace(uid_version=999))
         self.refused(87, client.raw_get_file_data, b"\0" * 4 + b"x" * 16)
+
+    def test_folder_of_another_group_is_refused(self):
+        self.handler._folders[self.volume.folder] = uuid4(), self.source
+        client = self.connect(session=False)
+        client.establish_connection(self.group, self.conn)
+        self.refused(0x2344, client.establish_session, self.conn,
+                     self.volume.folder)
+
+    def test_unfetched_answers_are_limited(self):
+        client = self.connect()
+        for _ in range(server.MAX_ANSWERS):
+            client.request_version_vector(1, self.conn, self.volume.folder)
+        self.refused(1450, client.request_version_vector, 1, self.conn,
+                     self.volume.folder)
 
     def test_other_principal_is_refused(self):
         self.handler._sessions[self.conn].principal = "other$@example.test"

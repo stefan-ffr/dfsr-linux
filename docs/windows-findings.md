@@ -46,6 +46,9 @@ Debian 13 host joined with Samba 4.22.11.
   its parameters.
 - It asks for the version vector with CHANGE_NOTIFY and generation 0 first and
   expects an immediate answer, then asks with CHANGE_ALL, then waits.
+- It installed a directory and files of 17 bytes and 2 MiB that a simulated
+  replicated folder offered. SHA-1, alternate data stream and security
+  descriptor were the same on Windows. Uncompressed `XBLO` blocks are accepted.
 
 ## DFS namespaces
 

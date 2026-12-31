@@ -24,7 +24,9 @@ ERROR_INVALID_PARAMETER = 87
 ERROR_OPERATION_ABORTED = 995
 CONNECTION_INVALID, CONTENTSET_NOT_FOUND = 0x2342, 0x2344
 INCOMPATIBLE_VERSION = 0x235A
+ERROR_NO_SYSTEM_RESOURCES = 1450
 MAX_TRANSFERS = 32  # open files per connection
+MAX_ANSWERS = 64    # version vectors that nobody fetched
 
 log = logging.getLogger("dfsr-server")
 
@@ -54,7 +56,8 @@ class _Session:
 
 
 class Handler:
-    """partners: {connection guid: (group guid, Kerberos principal)}."""
+    """partners: {connection guid: (group guid, Kerberos principal)}
+    folders: {folder guid: (group guid, source)}"""
 
     def __init__(self, partners, folders, version=0x00050000):
         self.version = version
@@ -72,8 +75,8 @@ class Handler:
             frstrans.OP_RDC_CLOSE: self._rdc_close,
             frstrans.OP_INITIALIZE_FILE_TRANSFER: self._initialize_transfer,
         }
-        for guid, folder in folders.items():
-            folder.subscribe(lambda guid=guid: self._changed(guid))
+        for guid, (_, source) in folders.items():
+            source.subscribe(lambda guid=guid: self._changed(guid))
 
     def handle(self, call):
         if call.opnum == frstrans.OP_ASYNC_POLL:
@@ -129,7 +132,7 @@ class Handler:
     def _folder(self, session, guid):
         if guid not in session.folders:
             raise Refused(CONTENTSET_NOT_FOUND)
-        return self._folders[guid]
+        return self._folders[guid][1]
 
     # --- connection ---
 
@@ -161,7 +164,7 @@ class Handler:
         connection, folder = r.guid(), r.guid()
         r.finish()
         session = self._session(call, connection)
-        if folder not in self._folders:
+        if self._folders.get(folder, (None,))[0] != session.group:
             raise Refused(CONTENTSET_NOT_FOUND)
         with session.lock:
             session.folders.add(folder)
@@ -183,6 +186,8 @@ class Handler:
             raise Refused(ERROR_INVALID_PARAMETER)
         log.debug("version vector request %d, type %d, change %d, generation %d",
                   sequence, kind, change, generation)
+        if len(session.answers) >= MAX_ANSWERS:
+            raise Refused(ERROR_NO_SYSTEM_RESOURCES)
         # The generation is read first: a change in between is reported again.
         current = source.generation
         if change == frstrans.CHANGE_ALL:
@@ -194,7 +199,7 @@ class Handler:
         return ndr.Writer().u32(0).data()
 
     def _changed(self, folder):
-        generation = self._folders[folder].generation
+        generation = self._folders[folder][1].generation
         for session in self._sessions.values():
             with session.lock:
                 sequence, known = session.waiting.get(folder, (0, generation))
@@ -219,13 +224,19 @@ class Handler:
         self._answer(session)
 
     def _answer(self, session, answer=None):
-        with session.lock:
-            if answer:
+        if answer:
+            with session.lock:
                 session.answers.append(answer)
-            while session.poll and session.answers:
+        while True:
+            with session.lock:
+                if not session.poll or not session.answers:
+                    return
                 poll, session.poll = session.poll, None
-                if poll.reply(self._poll_answer(*session.answers[0])):
-                    session.answers.popleft()
+                answer = session.answers.popleft()
+            # Not under the lock: sending can block.
+            if not poll.reply(self._poll_answer(*answer)):
+                with session.lock:
+                    session.answers.appendleft(answer)
 
     @staticmethod
     def _poll_answer(sequence, status, generation, vector, result=0):

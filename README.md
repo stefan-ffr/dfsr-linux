@@ -16,8 +16,8 @@ This is an independent implementation from Microsoft's open specifications
 affiliated with Microsoft or the Samba team.
 
 > **Status: early development.** Receiving from Windows Server 2022 works in the
-> lab. Sending does not exist yet, so this is a one-way copy, not a full
-> replication partner. Do not use it in production.
+> lab. The protocol side of sending works with a Windows partner, but local files
+> are not offered yet, so this is a one-way copy, not a full replication partner. Do not use it in production.
 
 ## What exists
 
@@ -27,6 +27,7 @@ affiliated with Microsoft or the Samba team.
 | `dfsr-receive` | Copies a partner's replicated folder and follows its changes: content, alternate data streams, NT ACLs, attributes, renames, deletions | against Windows Server 2022: about 1,800 objects compared from Windows, including after kills during the transfer |
 | `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
+| `dfsrlinux/server.py`, `rpcserver.py` | Server side: a partner connects, waits for changes and fetches files. Not connected to local files yet | Windows Server 2022 as client installed test files correctly |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
@@ -37,7 +38,7 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 1. Namespaces: `dfsnd` with real clients (works, one deviation open)
 2. Connection and version vector with a Windows partner (works)
 3. Receive only: files, ACLs, alternate data streams (works, see limits)
-4. Send, conflicts, deletions
+4. Send (protocol works), detect local changes, conflicts, deletions
 5. Remote Differential Compression
 6. Samba AD: create groups and namespaces without Windows tools, root referrals
    from Samba DCs, SYSVOL replication
