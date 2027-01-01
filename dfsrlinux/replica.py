@@ -10,7 +10,8 @@ import tempfile
 
 from . import xpress
 from .filestore import ObjectReader
-from .receiver import GONE, SKIPPED, State, fingerprint, same, unpack
+from .receiver import (GONE, SKIPPED, ReceiveError, State, fingerprint, same,
+                       unpack)
 from .server import KINDS, Busy, answer
 
 
@@ -58,7 +59,8 @@ class Replica:
             else:
                 try:
                     fd = receiver._open(uid, record, state)
-                except (FileNotFoundError, NotADirectoryError) as e:
+                except (FileNotFoundError, NotADirectoryError,
+                        ReceiveError) as e:
                     # moved or deleted, the next scan will tell
                     raise Busy("%s is not in its place" % update.name) from e
         try:

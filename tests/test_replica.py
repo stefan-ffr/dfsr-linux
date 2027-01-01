@@ -1,10 +1,13 @@
 """Two directories that replicate through the real server and client code."""
 
+import contextlib
+import functools
 import logging
 import os
 import random
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from uuid import uuid4
@@ -35,11 +38,20 @@ class Member:
         self.state.close()
 
     def fetch_from(self, other, before_download=None):
-        with frstrans.FrsTransport(dcerpc.Connection(
-                "127.0.0.1", other.server.port, frstrans.INTERFACE,
-                timeout=10)) as transport:
+        def connect():
+            transport = stack.enter_context(frstrans.FrsTransport(
+                dcerpc.Connection("127.0.0.1", other.server.port,
+                                  frstrans.INTERFACE, timeout=10)))
             transport.establish_connection(other.group, other.connection)
             transport.establish_session(other.connection, self.folder)
+            return transport
+
+        def more():
+            return [functools.partial(connect().download, other.connection)
+                    for _ in range(3)]
+
+        with contextlib.ExitStack() as stack:
+            transport = connect()
             if before_download:
                 download = transport.download
 
@@ -47,7 +59,7 @@ class Member:
                     before_download()
                     return download(*args)
                 transport.download = patched
-            return self.receiver.synchronize(transport, other.connection)[0]
+            return self.receiver.synchronize(transport, other.connection, more)[0]
 
     def path(self, *parts):
         return os.path.join(self.root, *parts)
@@ -513,6 +525,54 @@ class TwoWay(unittest.TestCase):
                         self.a.fetch_from(self.b)
                         self.b.fetch_from(self.a)
                 self.sync(8)
+
+
+class TwoWayAtTheSameTime(TwoWay):
+    """The same with several files that are received at the same time."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(receiver, "MANY", 1)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def sync(self, *args):
+        tree = super().sync(*args)
+        for member in (self.a, self.b):
+            self.assertEqual([n for n in os.listdir(member.path(receiver.STAGING))
+                              if n.endswith(".new")], [])
+        return tree
+
+    def test_many_files(self):
+        for i in range(100):
+            self.a.write("n%d" % i, os.urandom(i * 1000))
+        self.a.scanner.scan()
+        threads = set()
+        fetch = self.b.receiver._fetch
+
+        def spy(*args):
+            threads.add(threading.get_ident())
+            return fetch(*args)
+        with mock.patch.object(self.b.receiver, "_fetch", spy):
+            self.assertEqual(self.b.fetch_from(self.a), (100, 0, 0, 0))
+        self.assertGreater(len(threads), 1)
+        self.sync()
+
+    def test_broken_connection(self):
+        for i in range(50):
+            self.a.write("n%d" % i, b"%d" % i)
+        self.a.scanner.scan()
+        original, calls = self.b.receiver._receive, []
+
+        def broken(download, *args):
+            calls.append(1)
+            if len(calls) > 20:
+                raise dcerpc.RpcError("connection closed by peer")
+            return original(download, *args)
+        with mock.patch.object(self.b.receiver, "_receive", broken):
+            with contextlib.suppress(dcerpc.RpcError):
+                self.assertGreater(self.b.fetch_from(self.a).failed, 0)
+        self.assertEqual(len(self.sync()), 50)
 
 
 class TwoWayWithScans(TwoWay):

@@ -14,10 +14,12 @@ skips what is already in place.
 """
 
 import collections
+import concurrent.futures
 import contextlib
 import errno
 import logging
 import os
+import queue
 import secrets
 import sqlite3
 import stat
@@ -33,6 +35,7 @@ STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
 GONE, PRESENT, SKIPPED = 0, 1, 2
 MAX_DEPTH = 400
+MANY = 16        # files that are worth further connections
 INCOMPLETE = ""  # order of an object that has to be fetched again
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -385,6 +388,7 @@ class Receiver:
         self._receiving = threading.Lock()  # one partner after the other
         self.changed = lambda: None    # called when partners have to look again
         self._partner = []             # version vector of the partner
+        self._unsynced = set()         # directories with new names
         state.bind(folder, self.root)
         # Users may be able to rename things in root, so both directories are
         # opened once and never looked up by path again.
@@ -566,8 +570,15 @@ class Receiver:
         except UnicodeEncodeError as e:
             raise Unsupported("name is not valid Unicode") from e
 
-    def _fetch(self, download, update, name, dir_fd):
-        """Write the object."""
+    def _fetch(self, downloads, update, name, dir_fd):
+        """Write the object and return its identity. Uses a free download."""
+        download = downloads.get()
+        try:
+            return self._receive(download, update, name, dir_fd)
+        finally:
+            downloads.put(download)
+
+    def _receive(self, download, update, name, dir_fd):
         current, chunks = download(update)
         writer = None
         try:
@@ -585,21 +596,62 @@ class Receiver:
                 # The connection protects the data, parse() its completeness.
                 log.warning("%s: hash differs from the announced one", update.name)
             writer.finish()
-            self._written = writer.identity
             if update.is_directory:
                 self.state.put_times(update.uid, writer.times)
+            return writer.identity
         finally:
             chunks.close()
             if writer:
                 writer.close()
-        return current
 
-    def _store(self, download, update):
+    def _ahead(self, updates, downloads):
+        """Generator: (update, None or the Future of its file in staging).
+
+        Several files are received at the same time, but the caller installs
+        them one by one. Only files: directories are needed at their place.
+        """
+        workers = downloads.qsize()
+        if workers < 2:
+            yield from ((update, None) for update in updates)
+            return
+
+        def start(update):
+            if update.is_directory or update.attributes & REPARSE_POINT:
+                return update, None
+            return update, pool.submit(self._fetch, downloads, update,
+                                       key(update.uid) + ".new", self._staging_fd)
+
+        def finish(update, future):
+            if future and not future.cancel():
+                concurrent.futures.wait([future])
+                if self._exists(key(update.uid) + ".new", self._staging_fd):
+                    self._discard(key(update.uid) + ".new")  # was not needed
+
+        pool = concurrent.futures.ThreadPoolExecutor(workers)
+        waiting = collections.deque()
+        try:
+            for update in updates:
+                waiting.append(start(update))
+                if len(waiting) > 2 * workers:
+                    yield waiting[0]
+                    finish(*waiting.popleft())
+            while waiting:
+                yield waiting[0]
+                finish(*waiting.popleft())
+        finally:
+            for _, future in waiting:
+                if future:
+                    future.cancel()
+            while waiting:
+                finish(*waiting.popleft())
+            pool.shutdown()
+
+    def _store(self, downloads, update, fetched=None):
         """Return whether the state already has the new version."""
         if update.attributes & REPARSE_POINT:
             raise Unsupported("reparse point")
         if update.uid == self.root_uid:
-            self._fetch(download, update, ".", self._root_fd)
+            self._fetch(downloads, update, ".", self._root_fd)
             return False
         self._check_name(update.name)
         staging = self._staging_fd
@@ -613,14 +665,15 @@ class Receiver:
                         and not self._staged(update.uid)
                         and self._exists(update.name, parent))
             if in_place and update.is_directory:
-                self._fetch(download, update, update.name, parent)
+                self._written = self._fetch(downloads, update, update.name, parent)
                 return False
             if update.is_directory and self._staged(update.uid):
-                self._fetch(download, update, staged, staging)
+                self._written = self._fetch(downloads, update, staged, staging)
             else:
                 if update.is_directory:
                     os.mkdir(new, 0o700, dir_fd=staging)
-                self._fetch(download, update, new, staging)
+                self._written = (fetched.result() if fetched else
+                                 self._fetch(downloads, update, new, staging))
                 if in_place:
                     if self._lost(old, name=update.name, parent=parent):
                         self._keep_copy(update.name, parent)
@@ -633,7 +686,9 @@ class Receiver:
                 self._keep_foreign(update.name, parent)
             self.state.put(update, PRESENT)
             os.rename(staged, update.name, src_dir_fd=staging, dst_dir_fd=parent)
-            os.fsync(parent)
+            # If a power failure undoes this, the object is found in staging and
+            # fetched again, until _synchronize() stores the version vector.
+            self._unsynced.add(update.parent)
             return True
         finally:
             os.close(parent)
@@ -666,8 +721,24 @@ class Receiver:
         else:
             self._remove(uid)
 
-    def apply(self, updates, download):
-        """download(update) returns (current update, compressed chunks)."""
+    def _sync_directories(self):
+        while self._unsynced:
+            uid = next(iter(self._unsynced))
+            with contextlib.suppress(ReceiveError, FileNotFoundError,
+                                     NotADirectoryError):  # deleted since
+                fd = self._directory_fd(uid)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self._unsynced.remove(uid)
+
+    def apply(self, updates, download, more=None):
+        """download(update) returns (current update, compressed chunks).
+
+        more() is called if there is much to do and returns further functions
+        like download, which are used at the same time.
+        """
         before = self.state.version
         latest = {}
         for update in updates:
@@ -724,6 +795,11 @@ class Receiver:
                     or (record.parent, record.name) != (update.parent, update.name)):
                 self._move_away(uid, record)
 
+        downloads = queue.SimpleQueue()
+        downloads.put(download)
+        if more and len(live) >= MANY:
+            for function in more():
+                downloads.put(function)
         stored = skipped = removed = 0
         failed = []
         while live:  # parents before children
@@ -733,56 +809,59 @@ class Receiver:
                 failed += live
                 log.error("%d objects form a directory cycle", len(live))
                 break
-            for update in ready:
-                del live[update.uid]
-                self._pause()
-                if self._outdated(update):
-                    log.info("%s is newer here", update.name)
-                    continue
-                self._written = None
-                try:
-                    self._require_parent(update)
-                    if self._name_conflict(update):
-                        removed += 1
+            with contextlib.closing(self._ahead(ready, downloads)) as ahead:
+                for update, fetched in ahead:
+                    del live[update.uid]
+                    if fetched:
+                        self._wait(fetched)
+                    self._pause()
+                    if self._outdated(update):
+                        log.info("%s is newer here", update.name)
                         continue
-                    recorded = self._store(download, update)
-                except Vanished as e:
-                    old = self.state.get(update.uid)
-                    if update.is_directory and old and old.state == PRESENT:
-                        # Its entries have to go first; the next list has them.
-                        log.error("failed %s: %s", update.name, e)
-                        failed.append(update.uid)
-                        continue
-                    if (old and old.state == PRESENT
-                            and not self._staged(update.uid)):
-                        self._move_away(update.uid, old)
-                    self._dispose(update.uid, old)
-                    self.state.put(e.update, GONE)
-                    log.info("removed %s", update.name)
-                    removed += 1
-                except Unsupported as e:
-                    old = self.state.get(update.uid)
-                    if old and old.state == PRESENT:
-                        if update.is_directory:
+                    self._written = None
+                    try:
+                        self._require_parent(update)
+                        if self._name_conflict(update):
+                            removed += 1
+                            continue
+                        recorded = self._store(downloads, update, fetched)
+                    except Vanished as e:
+                        old = self.state.get(update.uid)
+                        if update.is_directory and old and old.state == PRESENT:
+                            # Its entries have to go first; the next list has them.
                             log.error("failed %s: %s", update.name, e)
                             failed.append(update.uid)
                             continue
-                        self._move_away(update.uid, old)
-                    self._dispose(update.uid, old)
-                    log.warning("skipped %s: %s", update.name, e)
-                    self.state.put(update, SKIPPED)
-                    skipped += 1
-                except (OSError, ValueError, ReceiveError,
-                        frstrans.FrsError) as e:
-                    log.error("failed %s: %s", update.name, e)
-                    failed.append(update.uid)
-                else:
-                    log.info("stored %s", update.name)
-                    if self._was_skipped(update):
-                        self.incomplete = True
-                    self.state.installed(update, self._look(update),
-                                         durable=not recorded)
-                    stored += 1
+                        if (old and old.state == PRESENT
+                                and not self._staged(update.uid)):
+                            self._move_away(update.uid, old)
+                        self._dispose(update.uid, old)
+                        self.state.put(e.update, GONE)
+                        log.info("removed %s", update.name)
+                        removed += 1
+                    except Unsupported as e:
+                        old = self.state.get(update.uid)
+                        if old and old.state == PRESENT:
+                            if update.is_directory:
+                                log.error("failed %s: %s", update.name, e)
+                                failed.append(update.uid)
+                                continue
+                            self._move_away(update.uid, old)
+                        self._dispose(update.uid, old)
+                        log.warning("skipped %s: %s", update.name, e)
+                        self.state.put(update, SKIPPED)
+                        skipped += 1
+                    except (OSError, ValueError, ReceiveError,
+                            frstrans.FrsError) as e:
+                        log.error("failed %s: %s", update.name, e)
+                        failed.append(update.uid)
+                    else:
+                        log.info("stored %s", update.name)
+                        if self._was_skipped(update):
+                            self.incomplete = True
+                        self.state.installed(update, self._look(update),
+                                             durable=not recorded)
+                        stored += 1
         for uid, update in dead.items():
             if self._outdated(update):
                 continue
@@ -899,12 +978,20 @@ class Receiver:
             # Whoever created it moves or deletes it when it learns about that.
             raise Unsupported("parent directory was deleted")
 
-    def synchronize(self, transport, connection):
-        """One complete run. Return (Result, generation)."""
+    def synchronize(self, transport, connection, more=None):
+        """One complete run. Return (Result, generation). more: see apply()."""
         folder = self.root_uid[0]
         generation, vector = transport.version_vector(connection, folder)
         with self._receiving, self.lock:
-            return self._synchronize(transport, connection, vector), generation
+            return (self._synchronize(transport, connection, vector, more),
+                    generation)
+
+    def _wait(self, future):
+        self.lock.release()
+        try:
+            concurrent.futures.wait([future])
+        finally:
+            self.lock.acquire()
 
     def _pause(self):
         """Let the scanner work between two objects.
@@ -936,7 +1023,7 @@ class Receiver:
                 and record.order > order(update)
                 and not self._staged(update.uid))
 
-    def _synchronize(self, transport, connection, vector):
+    def _synchronize(self, transport, connection, vector, more):
         folder = self.root_uid[0]
         self._partner = vector
         wanted = subtract(vector, self.state.everything())
@@ -944,17 +1031,18 @@ class Receiver:
             return Result(0, 0, 0, 0)
         result = self.apply(
             transport.updates(connection, folder, wanted),
-            lambda update: transport.download(connection, update))
+            lambda update: transport.download(connection, update), more)
         if self.incomplete:
             # Children of a directory that was skipped until now are not new,
             # so the partner has to list everything once more.
             again = self.apply(
                 transport.updates(connection, folder, vector),
-                lambda update: transport.download(connection, update))
+                lambda update: transport.download(connection, update), more)
             result = Result(result.stored + again.stored,
                             result.removed + again.removed,
                             again.skipped, result.failed + again.failed)
         if not result.failed:
+            self._sync_directories()
             self.state.vector = union(self.state.vector, vector)
             self.changed()
         return result

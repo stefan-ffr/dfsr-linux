@@ -7,7 +7,9 @@ systemd starts it again (for example after a change of the configuration).
 
 import argparse
 import collections
+import contextlib
 import fcntl
+import functools
 import logging
 import os
 import queue
@@ -65,6 +67,8 @@ def main(argv=None):
     p.add_argument("--scan-interval", type=float, default=10,
                    help="seconds between searches for local changes")
     p.add_argument("--timeout", type=int, default=120, help="seconds per call")
+    p.add_argument("--transfers", type=int, default=8,
+                   help="files that are received at the same time")
     p.add_argument("--smb-conf")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
@@ -158,13 +162,35 @@ class Service:
             transport.establish_session(connection, folder)
             log.info("connected to %s", host)
             while True:
-                result, generation = receiver.synchronize(transport, connection)
+                with contextlib.ExitStack() as further:
+                    result, generation = receiver.synchronize(
+                        transport, connection,
+                        lambda: self._further(host, connection, further))
                 if any(result):
                     print("%s: stored %d, removed %d, skipped %d, failed %d"
                           % (host, *result), flush=True)
                 if result.failed:
                     raise ReceiveError("incomplete, trying again")
                 transport.wait_for_change(connection, folder, generation)
+
+    def _further(self, host, connection, stack):
+        """More connections to the partner, closed by stack."""
+        downloads = []
+        try:
+            with self._directory_lock:
+                _, tickets, _, _ = self._login()
+                with tickets as ccache:
+                    for _ in range(self.args.transfers - 1):
+                        transport = stack.enter_context(frstrans.connect(
+                            host, ccache, timeout=self.args.timeout))
+                        transport.establish_connection(self.config.group, connection)
+                        transport.establish_session(connection, self.config.folder)
+                        downloads.append(
+                            functools.partial(transport.download, connection))
+        except ERRORS as e:
+            log.warning("%s: only %d transfers at a time: %s",
+                        host, len(downloads) + 1, e)
+        return downloads
 
     def _scan(self, receiver):
         scanner = Scanner(receiver)
@@ -224,6 +250,7 @@ class Service:
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
         self.config = config = self.read_config()
+        os.sync()  # new names of an interrupted run may not be on disk yet
         acls = SambaAcls(load_smb_conf(args.smb_conf), args.share)
         receiver = Receiver(target, State(args.state), config.folder, acls)
         handler = server.Handler(
