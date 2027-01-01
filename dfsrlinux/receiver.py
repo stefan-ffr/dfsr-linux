@@ -301,6 +301,27 @@ class State:
         self._db.execute("UPDATE objects SET seen = ? WHERE uid = ?",
                          (seen, key(uid)))
 
+    def installed(self, update, seen, durable):
+        """Store that the object is in its place, in one step.
+
+        Without durable a power failure can undo it, as if the program had
+        been killed just before. The next durable change makes it permanent.
+        """
+        if not durable:
+            self._db.execute("PRAGMA synchronous = NORMAL")
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self.put(update, PRESENT)
+                self.see(update.uid, seen)
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+        finally:
+            if not durable:
+                self._db.execute("PRAGMA synchronous = FULL")
+
     def commit(self, changes, version, incomplete=None):
         """Store local changes, [(Update, state, seen)], in one step."""
         self._db.execute("BEGIN IMMEDIATE")
@@ -466,26 +487,26 @@ class Receiver:
         finally:
             os.close(parent)
 
-    def _remember(self, update):
-        """Record the fingerprint of an object that was just installed."""
+    def _look(self, update):
+        """The fingerprint of an object that was just installed, or None."""
         if update.uid == self.root_uid:
-            return
+            return None
         try:
-            fd = self._open(update.uid, self.state.get(update.uid))
+            fd = self._open(update.uid, update)
         except (OSError, ReceiveError) as e:
             log.debug("%s: %s", update.name, e)
-            return  # the next scan looks at it
+            return None  # the next scan looks at it
         try:
             seen = fingerprint(fd)
         except OSError:
-            return
+            return None
         finally:
             os.close(fd)
         written = self._written
         if (written and not update.is_directory
                 and [int(n) for n in seen.split()[:3]] != written):
-            return  # already changed again
-        self.state.see(update.uid, seen)
+            return None  # already changed again
+        return seen
 
     def _lost(self, record, name, parent):
         """Does the partner not know what is stored locally?"""
@@ -573,11 +594,12 @@ class Receiver:
         return current
 
     def _store(self, download, update):
+        """Return whether the state already has the new version."""
         if update.attributes & REPARSE_POINT:
             raise Unsupported("reparse point")
         if update.uid == self.root_uid:
             self._fetch(download, update, ".", self._root_fd)
-            return
+            return False
         self._check_name(update.name)
         staging = self._staging_fd
         staged = key(update.uid)
@@ -591,7 +613,7 @@ class Receiver:
                         and self._exists(update.name, parent))
             if in_place and update.is_directory:
                 self._fetch(download, update, update.name, parent)
-                return
+                return False
             if update.is_directory and self._staged(update.uid):
                 self._fetch(download, update, staged, staging)
             else:
@@ -604,13 +626,14 @@ class Receiver:
                     os.rename(new, update.name, src_dir_fd=staging,
                               dst_dir_fd=parent)
                     os.fsync(parent)
-                    return
+                    return False
                 os.rename(new, staged, src_dir_fd=staging, dst_dir_fd=staging)
             if self._exists(update.name, parent):
                 self._keep_foreign(update.name, parent)
             self.state.put(update, PRESENT)
             os.rename(staged, update.name, src_dir_fd=staging, dst_dir_fd=parent)
             os.fsync(parent)
+            return True
         finally:
             os.close(parent)
             if self._exists(new, staging):
@@ -660,10 +683,11 @@ class Receiver:
                 staged = self._staged(uid)
                 if (record.order == order(update) and not record.raw
                         and not staged):  # from a state file of format 1
-                    self.state.put(update, record.state)
                     if record.state == PRESENT:
                         self._written = None
-                        self._remember(update)
+                        self.state.installed(update, self._look(update), True)
+                    else:
+                        self.state.put(update, record.state)
                 if record.state == GONE or (record.state == PRESENT
                                             and not staged):
                     del latest[uid]
@@ -700,7 +724,7 @@ class Receiver:
                     if self._name_conflict(update):
                         removed += 1
                         continue
-                    self._store(download, update)
+                    recorded = self._store(download, update)
                 except Vanished as e:
                     old = self.state.get(update.uid)
                     if update.is_directory and old and old.state == PRESENT:
@@ -735,8 +759,8 @@ class Receiver:
                     log.info("stored %s", update.name)
                     if self._was_skipped(update):
                         self.incomplete = True
-                    self.state.put(update, PRESENT)
-                    self._remember(update)
+                    self.state.installed(update, self._look(update),
+                                         durable=not recorded)
                     stored += 1
         for uid, update in dead.items():
             if self._staged(uid):
