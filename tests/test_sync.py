@@ -36,6 +36,20 @@ class WatchConfig(unittest.TestCase):
             self.watch(*[DirectoryError("no answer")] * 9)
 
 
+class UnknownPartner(unittest.TestCase):
+    def test_looks_into_the_directory_once(self):
+        service = sync.Service(None)
+        with mock.patch.object(sync.threading, "Timer") as timer:
+            service._look_again()
+            service._look_again()
+            timer.assert_called_once()
+            self.assertFalse(service._reload.is_set())
+            timer.call_args.args[1]()
+            self.assertTrue(service._reload.is_set())
+            service._look_again()
+            self.assertEqual(timer.call_count, 2)
+
+
 class ReadConfig(unittest.TestCase):
     def read(self, *answers):
         logging.disable(logging.CRITICAL)

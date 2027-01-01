@@ -50,6 +50,10 @@ share = yes`, and the path `C:\` followed by the Unix path. A share `C$` for `/`
 has the right path and is refused as well, so the type matters. Adding the member
 and its connections works.
 
+`dfsrlinux/rpchost.py` therefore stands between smbd and Samba's pipe `srvsvc` and
+corrects type and path of the one share that stands for the base directory. With
+that, `Set-DfsrMembership` accepts the path.
+
 ## Python: authenticated generic RPC connections crash
 
 `samba.dcerpc.ClientConnection(binding, (uuid, version), lp, creds)` segfaults

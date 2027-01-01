@@ -30,6 +30,8 @@ override_dh_auto_install:
 	# Samba's RPC servers without the pipe netdfs, which dfsnd serves
 	install -d $(LIBRARY)/samba
 	install -m 755 debian/rpcd.in $(LIBRARY)/samba/without-netdfs
+	sed 's/@MODULE@/rpchost/' debian/command.in > $(LIBRARY)/samba/rpchost
+	chmod 755 $(LIBRARY)/samba/rpchost
 	for name in classic fsrvp lsad mdssvc spoolss winreg; do \
 		ln -s without-netdfs $(LIBRARY)/samba/rpcd_$$name || exit 1; done
 

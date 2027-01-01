@@ -3,5 +3,6 @@ dfsr-linux (0.1.0~b1) unstable; urgency=medium
   * First beta: dfsr-sync with a configuration file, dfsr-admin, dfsnd.
   * The Windows tools can manage namespaces on this server.
   * dfsn-admin manages namespaces without Windows.
+  * Set-DfsrMembership accepts a path like D:\Data for this server.
 
  -- dfsr-linux <stefan-ffr@users.noreply.github.com>  Fri, 01 Jan 2027 18:00:00 +0100

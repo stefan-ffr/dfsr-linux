@@ -10,7 +10,9 @@ Before=smbd.service dfsnd.service
 ExecCondition=/bin/sh -c "testparm -s --parameter-name='rpc start on demand helpers' 2>/dev/null | grep -qix no"
 # One that smbd started before this setting would stay and keep its lock
 ExecStartPre=-/usr/bin/pkill --full "^/usr/libexec/samba/samba-dcerpcd .*--np-helper"
-ExecStart=/usr/libexec/samba/samba-dcerpcd --foreground --no-process-group \
+# Between smbd and the pipe srvsvc, for shares like D$
+ExecStart=/usr/share/dfsr-linux/samba/rpchost \
+    /usr/libexec/samba/samba-dcerpcd --foreground --no-process-group \
     /usr/share/dfsr-linux/samba/rpcd_classic \
     /usr/share/dfsr-linux/samba/rpcd_fsrvp \
     /usr/share/dfsr-linux/samba/rpcd_lsad \

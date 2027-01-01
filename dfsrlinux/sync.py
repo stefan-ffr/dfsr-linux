@@ -33,6 +33,8 @@ from .scanner import Scanner
 
 RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
+WAITING_INTERVAL = 60  # as long as there is nothing to do
+UNKNOWN_DELAY = 10  # from an unknown partner to a look into AD
 CLEAN_INTERVAL = 600  # seconds between two looks at old conflicts
 MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
@@ -120,6 +122,7 @@ class Service:
         self._controllers = (DomainControllers(settings.dc) if settings else None)
         self.receivers = {}  # {folder name: Receiver}
         self._reload = threading.Event()  # do not wait for CONFIG_INTERVAL
+        self._unknown = threading.Lock()  # held during UNKNOWN_DELAY
 
     # --- Active Directory ---
 
@@ -430,6 +433,18 @@ class Service:
             stack.pop_all()  # open until the end of the process
         return receiver
 
+    def _look_again(self):
+        """The partner seems to know more than we do. Not more often than once
+        in UNKNOWN_DELAY, because every computer of the domain can ask."""
+        def look():
+            self._unknown.release()
+            self._reload.set()
+
+        if self._unknown.acquire(blocking=False):
+            timer = threading.Timer(UNKNOWN_DELAY, look)
+            timer.daemon = True
+            timer.start()
+
     def _wait_for_config(self):
         """With a base directory, an empty configuration is not an error."""
         while True:
@@ -438,8 +453,9 @@ class Service:
             except adconfig.NotConfigured as e:
                 if not self.settings.base:
                     raise
-                log.warning("%s; looking again in %d seconds", e, CONFIG_INTERVAL)
-            self._reload.wait(CONFIG_INTERVAL)
+                log.warning("%s; looking again in %d seconds", e,
+                            WAITING_INTERVAL)
+            self._reload.wait(WAITING_INTERVAL)
             self._reload.clear()
 
     def run(self):
@@ -468,7 +484,8 @@ class Service:
         if not folders:
             raise ReceiveError("no folder can be used")
         if partners:
-            handler = server.Handler(partners, offered)
+            handler = server.Handler(partners, offered,
+                                     unknown=self._look_again)
             own = rpcserver.Server(frstrans.INTERFACE, handler, port=settings.port,
                                    keytab=settings.keytab,
                                    allowed=handler.is_partner)

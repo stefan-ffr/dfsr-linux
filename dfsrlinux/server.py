@@ -65,9 +65,13 @@ class _Session:
 
 class Handler:
     """partners: {connection guid: (group guid, Kerberos principal)}
-    folders: {folder guid: (group guid, source)}"""
+    folders: {folder guid: (group guid, source)}
+    unknown() is called when somebody asks who is no partner or for another
+    connection: perhaps the configuration has changed."""
 
-    def __init__(self, partners, folders, version=0x00050000):
+    def __init__(self, partners, folders, version=0x00050000,
+                 unknown=lambda: None):
+        self._unknown = unknown
         self.version = version
         self._folders = folders
         self._sessions = {
@@ -88,8 +92,11 @@ class Handler:
 
     def is_partner(self, principal):
         """For rpcserver.Server(allowed=...)."""
-        return any(session.principal == principal.lower()
-                   for session in self._sessions.values())
+        known = any(session.principal == principal.lower()
+                    for session in self._sessions.values())
+        if not known:
+            self._unknown()
+        return known
 
     def handle(self, call):
         if call.opnum == frstrans.OP_ASYNC_POLL:
@@ -159,6 +166,8 @@ class Handler:
     def _establish_connection(self, call, r):
         group, connection, version, _ = r.guid(), r.guid(), r.u32(), r.u32()
         r.finish()
+        if connection not in self._sessions:
+            self._unknown()
         session = self._session(call, connection, False)
         if session.group != group:
             raise Refused(CONNECTION_INVALID)

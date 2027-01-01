@@ -19,7 +19,6 @@ from . import dcerpc, ndr, rpcserver
 ADMINISTRATORS = "S-1-5-32-544"
 MAGIC, LEVEL = b"NPAM", 8
 MAX_HELLO = 1 << 20
-MAX_CONNECTIONS = 64
 IDLE_TIMEOUT = 600
 MESSAGE_MODE, DEVICE_STATE, ALLOCATION = 2, 0x5FF, 4096
 
@@ -62,6 +61,14 @@ def parse_hello(data):
     info = ndr_unpack(auth.session_info_transport, reader.rest()).session_info
     return Identity("%s\\%s" % (info.info.domain_name, info.info.account_name),
                     frozenset(str(s) for s in info.security_token.sids))
+
+
+def receive_hello(sock):
+    """The first message in either direction, without its length."""
+    size = struct.unpack(">I", _exactly(sock, 4))[0]
+    if size > MAX_HELLO:
+        raise ndr.NdrError("message too long")
+    return _exactly(sock, size)
 
 
 def answer(status=0):
@@ -126,12 +133,13 @@ class PipeServer:
 
     keytab = None  # the client is known already
     fragment = dcerpc.MAX_FRAGMENT
+    connections = 64  # at the same time
 
     def __init__(self, path, interface, handler):
         self.interface, self.handler = interface, handler
         self.own_address = b"\\PIPE\\%s\0" % os.path.basename(path).encode()
         self._path, self._closed = path, False
-        self._free = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._free = threading.BoundedSemaphore(self.connections)
         try:
             if stat.S_ISSOCK(os.lstat(path).st_mode):
                 os.unlink(path)  # left over
@@ -175,22 +183,22 @@ class PipeServer:
                 sock.close()
 
     def _serve(self, sock):
-        connection = None
         try:
             sock.settimeout(IDLE_TIMEOUT)
-            size = struct.unpack(">I", _exactly(sock, 4))[0]
-            if size > MAX_HELLO:
-                raise ndr.NdrError("message too long")
-            identity = parse_hello(_exactly(sock, size))
-            sock.sendall(answer())
-            connection = _Connection(self, Messages(sock), identity)
-            connection.serve()
+            self._talk(sock)
         except ConnectionError:
             pass  # the client is done
         except (OSError, RuntimeError, ValueError, struct.error) as e:
             log.warning("%s: %s", self._path, e)
         finally:
-            if connection:
-                connection.close()
             sock.close()
             self._free.release()
+
+    def _talk(self, sock):
+        identity = parse_hello(receive_hello(sock))
+        sock.sendall(answer())
+        connection = _Connection(self, Messages(sock), identity)
+        try:
+            connection.serve()
+        finally:
+            connection.close()
