@@ -13,7 +13,7 @@ from .dcerpc import RpcFault
 from .directory import DirectoryError
 from .namespaces import PRIORITY_CODES
 from .nsadmin import (ACCESS_DENIED, FORCE_SYNC, INVALID_PARAMETER,
-                      NOT_SUPPORTED, RESYNCHRONIZE, Refused)
+                      NOT_SUPPORTED, RESYNCHRONIZE, Refused, printable)
 from .rpcserver import FAULT_OP_RANGE
 
 INTERFACE = (uuid.UUID("4fc742e0-4a10-11cf-8273-00aa004ae673"), 3)
@@ -129,11 +129,6 @@ def _blob(reader, size):
     return reader.bytes(size)
 
 
-def _printable(text):
-    """Nobody writes lines of their own into the log."""
-    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(text))
-
-
 class Handler:
     def __init__(self, management, changed=lambda notify: None):
         """management(sids) is a context manager that gives a Management.
@@ -162,11 +157,11 @@ class Handler:
         except Refused as e:
             log.log(logging.WARNING if e.status == ACCESS_DENIED
                     else logging.INFO, "%s: %s: refused: %s",
-                    *map(_printable, (identity.account, what, e)))
+                    *map(printable, (identity.account, what, e)))
             return e.status, None
         except (DirectoryError, OSError, RuntimeError, ValueError) as e:
             log.error("%s: %s: %s",
-                      *map(_printable, (identity.account, what, e)))
+                      *map(printable, (identity.account, what, e)))
             return INTERNAL_ERROR, None
 
     def _change(self, identity, writer, what, function):
@@ -176,7 +171,7 @@ class Handler:
 
         status, notify = self._try(identity, what, run)
         if status == OK:
-            log.warning("%s: %s", *map(_printable, (identity.account, what)))
+            log.warning("%s: %s", *map(printable, (identity.account, what)))
             self._changed(notify)
         writer.u32(status)
 
@@ -225,7 +220,7 @@ class Handler:
             settings = _read_settings(reader, reader.u32())
         except Refused as e:
             log.info("%s: change %s: %s",
-                     *map(_printable, (identity.account, path, e)))
+                     *map(printable, (identity.account, path, e)))
             writer.u32(e.status)
             return
         shown = {k: "..." if k == "descriptor" else v

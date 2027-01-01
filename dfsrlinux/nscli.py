@@ -72,7 +72,8 @@ class DirectManagement(nsadmin.Management):
 
 class Admin:
     def __init__(self, directory, realm, log=print):
-        self.directory, self.realm, self.log = directory, realm.lower(), log
+        self.directory, self.realm = directory, realm.lower()
+        self.log = lambda text: log(nsadmin.printable(text))
 
     def _management(self, name, *hosts):
         return DirectManagement(self.directory, self.realm, name, hosts)
@@ -107,17 +108,25 @@ class Admin:
         if not management._authorize(name):
             self.directory.add(anchor, "msDFS-NamespaceAnchor",
                                {"msDFS-SchemaMajorVersion": "2"})
+        self._join(management, anchor, computer, path, dns, name, comment, True)
+
+    def _join(self, management, anchor, computer, path, dns, name, comment, new):
+        """Permissions first, as Windows, but not if the host does not join."""
         self.directory.set_server(anchor, computer, True)
-        management.add_root_target(
-            path, "\\\\%s\\%s" % (dns, name), 2, comment, True, 0)
+        try:
+            management.add_root_target(
+                path, "\\\\%s\\%s" % (dns, name), 2, comment, new, 0)
+        except (DirectoryError, nsadmin.Refused) as e:
+            if getattr(e, "status", None) != nsadmin.ALREADY_EXISTS:
+                self.directory.set_server(anchor, computer, False)
+            raise
 
     def add_server(self, name, host):
         dns, computer = self._host(host)
         management = self._management(name, dns)
         root = management.get(self._path(name))
-        self.directory.set_server(self._anchor(name), computer, True)
-        management.add_root_target(
-            root.path, "\\\\%s\\%s" % (dns, name), 2, None, False, 0)
+        self._join(management, self._anchor(name), computer, root.path, dns,
+                   name, None, False)
 
     def remove_server(self, name, host):
         try:
@@ -126,12 +135,18 @@ class Admin:
             dns, computer = host, None
         management = self._management(name, dns)
         root = management.get(self._path(name))
-        if len(root.targets) == 1:
+        target = "\\\\%s\\%s" % (dns, name)
+        serves = any(management._same(t.path, target) for t in root.targets)
+        if serves and len(root.targets) == 1:
             raise DirectoryError("%s is the last server; see remove" % host)
-        management.remove_root_target(
-            root.path, "\\\\%s\\%s" % (dns, name), nsadmin.FORCE)
+        # Also if it is no server any more: the Windows tools, or an
+        # interrupted command, leave the permissions.
         if computer:
             self.directory.set_server(self._anchor(name), computer, False)
+        if serves:
+            management.remove_root_target(root.path, target, nsadmin.FORCE)
+        elif not computer:
+            raise DirectoryError("%s does not serve %s" % (host, name))
 
     def remove(self, name):
         self._management(name).get(self._path(name))
@@ -246,7 +261,7 @@ def main(argv=None):
          "set": lambda: admin.set(args.name, args.folder, settings),
          }[args.command]()
     except (DirectoryError, nsadmin.Refused) as e:
-        print("dfsn-admin: %s" % e, file=sys.stderr)
+        print("dfsn-admin: %s" % nsadmin.printable(e), file=sys.stderr)
         return 1
     return 0
 

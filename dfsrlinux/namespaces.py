@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from collections import namedtuple
 from xml.sax.saxutils import escape
 
-from .directory import DirectoryError
+from .directory import DirectoryError, escape_filter
 
 Target = namedtuple("Target", "path online priority_class rank")
 Link = namedtuple("Link", "path online targets")
@@ -186,11 +186,30 @@ def container(directory):
     return "CN=Dfs-Configuration,CN=System," + directory.base_dn
 
 
+def find_entries(directory, name=None, attrs=()):
+    """The entries of all namespaces, or those with this name.
+
+    Only where they belong: version 1 in the container, version 2 in the anchor
+    of the same name. Who manages one namespace may create any object below its
+    anchor, also one with the name of another namespace.
+    """
+    base, attrs = container(directory), ["name", *attrs]
+
+    def search(base, object_class, name, attrs):
+        match = "(name=%s)" % escape_filter(name) if name else ""
+        return directory.search(base, "one", "(&(objectClass=%s)%s)"
+                                % (object_class, match), attrs)
+
+    found = search(base, "fTDfs", name, attrs)
+    for anchor in search(base, "msDFS-NamespaceAnchor", name, ["name"]):
+        found += search(anchor.dn, "msDFS-Namespacev2", anchor.text("name"),
+                        attrs)
+    return found
+
+
 def list_namespaces(directory):
     """The names of all namespaces of the domain."""
-    return sorted({e.text("name") for e in directory.search(
-        container(directory), "sub",
-        "(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2))", ["name"])})
+    return sorted({e.text("name") for e in find_entries(directory)})
 
 
 def read_root_targets(directory, name):
@@ -200,13 +219,7 @@ def read_root_targets(directory, name):
 
 def read_namespace(directory, name, with_links=True):
     """Read one namespace. Raises if it is missing or malformed."""
-    from .directory import escape_filter
-
-    found = directory.search(
-        container(directory), "sub",
-        "(&(name=%s)(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2)))"
-        % escape_filter(name),
-        ["objectClass", "name", "pKT", "msDFS-TargetListv2"])
+    found = find_entries(directory, name, ["pKT", "msDFS-TargetListv2"])
     if len(found) != 1:
         raise DirectoryError("namespace %r: %d matches" % (name, len(found)))
     entry = found[0]

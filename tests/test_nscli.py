@@ -61,6 +61,26 @@ class Commands(unittest.TestCase):
         self.admin.remove_server("pub", "fs1.lab.test")
         self.assertEqual(self.directory.servers, [("CN=pc-fs1", False)])
 
+    def test_permissions_end_with_the_service(self):
+        # Removed with other tools before: only the permissions are left
+        self.admin.remove_server("pub", "fs2")
+        self.assertEqual(self.directory.servers, [("CN=pc-fs2", False)])
+        # A failed attempt leaves none
+        self.directory.servers.clear()
+
+        def fail(*args):
+            raise DirectoryError("no")
+
+        self.directory.exchange = fail
+        with self.assertRaises(DirectoryError):
+            self.admin.add_server("pub", "fs2")
+        self.assertEqual(self.directory.servers,
+                         [("CN=pc-fs2", True), ("CN=pc-fs2", False)])
+
+    def test_output_is_harmless(self):
+        self.admin.set("pub", None, {"comment": "a\x1b[2J\nb"})
+        self.assertNotRegex("".join(self.show("pub")), "[\x1b\n]")
+
 
 if __name__ == "__main__":
     unittest.main()

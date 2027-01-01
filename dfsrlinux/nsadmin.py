@@ -41,6 +41,14 @@ DELETED_LINK_TTL = 86400
 # Not possible in names, or not in XML
 ILLEGAL = re.compile('[/:*?"<>|\x00-\x1f\ud800-\udfff\ufffe\uffff]')
 
+
+
+def printable(text):
+    """Without line breaks and control characters, for the log and terminals.
+    Names and comments can come from anybody who manages some namespace."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(text))
+
+
 log = logging.getLogger("dfs-management")
 Item = namedtuple("Item", "path comment state timeout guid flags descriptor "
                           "targets root entry")
@@ -133,10 +141,7 @@ class Management:
         return found[0]
 
     def _find(self, name):
-        found = self.directory.search(
-            namespaces.container(self.directory), "sub",
-            "(&(name=%s)(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2)))"
-            % escape_filter(name), ["name"] + ATTRIBUTES)
+        found = namespaces.find_entries(self.directory, name, ATTRIBUTES)
         if len(found) > 1:
             raise DirectoryError("%d namespaces %s" % (len(found), name))
         if not found:

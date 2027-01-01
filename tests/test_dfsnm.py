@@ -356,11 +356,17 @@ class Discovery(Base):
     def test_only_the_share_of_the_same_name(self):
         self.assertEqual(self.find(), [("pub", "/srv/pub")])
         # Somebody else's namespace points to the share of this one
-        self.directory.add("CN=evil,CN=evil," + DFS, "msDFS-Namespacev2", {
-            "msDFS-TargetListv2": build_target_xml([own("\\\\lin\\pub")])})
+        self.directory.add("CN=evil," + DFS, "msDFS-NamespaceAnchor", {})
+        for name, served in (("evil", "pub"), ("x", "x"), ("pub", "pub")):
+            self.directory.add("CN=%s,CN=evil,%s" % (name, DFS),
+                               "msDFS-Namespacev2", {
+                "msDFS-TargetListv2": build_target_xml(
+                    [own("\\\\lin\\" + served)])})
         self.assertEqual(self.find(), [("pub", "/srv/pub")])
+        self.assertEqual(self.status(4, NS, [None], [None], 1), 0)
 
     def test_a_damaged_namespace_does_not_matter_to_others(self):
+        self.directory.add("CN=x," + DFS, "msDFS-NamespaceAnchor", {})
         self.directory.add("CN=x,CN=x," + DFS, "msDFS-Namespacev2",
                            {"msDFS-TargetListv2": b"<broken"})
         with self.assertLogs("dfsnd", "ERROR"):
