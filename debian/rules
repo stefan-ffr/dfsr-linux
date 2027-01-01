@@ -22,6 +22,7 @@ override_dh_auto_install:
 	install -m 644 dfsrlinux/*.py $(LIBRARY)/dfsrlinux
 	sed 's/@MODULE@/sync/' debian/command.in > $(ROOT)/usr/sbin/dfsr-sync
 	sed 's/@MODULE@/admin/' debian/command.in > $(ROOT)/usr/sbin/dfsr-admin
+	sed 's/@MODULE@/nscli/' debian/command.in > $(ROOT)/usr/sbin/dfsn-admin
 	sed 's/@MODULE@/receive/' debian/command.in > $(ROOT)/usr/sbin/dfsr-receive
 	sed 's/@MODULE@/probe/' debian/command.in > $(ROOT)/usr/sbin/dfsr-probe
 	sed 's/@MODULE@/dfsnd/' debian/command.in > $(ROOT)/usr/sbin/dfsnd

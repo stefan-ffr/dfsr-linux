@@ -85,11 +85,12 @@ def build_target_xml(targets):
     return "\r\n".join(lines + ["</targets>"]).encode("utf-16")
 
 
-def _read_v2(directory, entry):
+def _read_v2(directory, entry, with_links):
     links = []
-    for e in directory.search(
+    for e in with_links and directory.search(
             entry.dn, "one", "(objectClass=msDFS-Linkv2)",
-            ["msDFS-LinkPathv2", "msDFS-TargetListv2", "msDFS-Propertiesv2"]):
+            ["msDFS-LinkPathv2", "msDFS-TargetListv2", "msDFS-Propertiesv2"]
+            ) or ():
         properties = {v.decode("utf-8").lower()
                       for v in e.values("msDFS-Propertiesv2")}
         links.append(Link(
@@ -192,7 +193,12 @@ def list_namespaces(directory):
         "(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2))", ["name"])})
 
 
-def read_namespace(directory, name):
+def read_root_targets(directory, name):
+    """Only the servers, so that a malformed link does not matter."""
+    return read_namespace(directory, name, False).targets
+
+
+def read_namespace(directory, name, with_links=True):
     """Read one namespace. Raises if it is missing or malformed."""
     from .directory import escape_filter
 
@@ -206,7 +212,7 @@ def read_namespace(directory, name):
     entry = found[0]
     try:
         if entry.raw("pKT") is None:
-            return _read_v2(directory, entry)
+            return _read_v2(directory, entry, with_links)
         targets, links = parse_pkt(entry.raw("pKT"))
     except (FormatError, UnicodeDecodeError, ValueError) as e:
         raise DirectoryError("namespace %s: %s" % (name, e)) from e

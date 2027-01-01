@@ -28,6 +28,7 @@ affiliated with Microsoft or the Samba team.
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
 | `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with two Windows Server 2022 in a full mesh: create, change, rename, move, delete, conflicts on all three servers, also while the service is killed repeatedly |
 | `dfsr-admin` | Creates and removes replication groups, folders, members and connections in AD without Windows tools | against Samba AD; not yet used for a group with Windows members |
+| `dfsn-admin` | Creates and changes namespaces in AD without Windows tools | in a Samba AD with two Linux servers |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
@@ -41,7 +42,7 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 4. Send, detect local changes, conflicts, deletions (works with two partners)
 5. Remote Differential Compression
 6. Samba AD: replication groups without Windows tools (works), namespaces without
-   Windows tools, root referrals from Samba DCs, SYSVOL replication (works
+   Windows tools (works), root referrals from Samba DCs, SYSVOL replication (works
    between Samba DCs)
 
 ## Usage
@@ -210,6 +211,17 @@ It only changes links and directories it created itself. If AD cannot be read
 completely, it changes nothing. `DFSND_ARGS="--map public=/srv/dfsroots/public"` in
 `/etc/default/dfsnd` names them instead.
 
+#### Without Windows
+
+`dfsn-admin` writes namespaces into AD, with the ticket of a domain administrator:
+
+```sh
+dfsn-admin create public linux1
+dfsn-admin add-server public linux2
+dfsn-admin add-folder public 'Sales/Plans' '\\linux1.example.test\plans'
+dfsn-admin show public
+```
+
 #### With the Windows tools
 
 The Windows tools manage a namespace through its servers, on the pipe `netdfs`.
@@ -240,6 +252,7 @@ administrators and those to whom it was delegated. To be a local administrator o
 the Linux server is not enough. Every change is logged with the account. The
 servers of a namespace tell each other about changes.
 
+- The share must have the name of the namespace, unless `--map` says otherwise.
 - Only domain-based namespaces in the format of Windows Server 2008. Those of
   Windows 2000 are served, but not managed. There are no stand-alone namespaces.
 - Permissions on folders (`Grant-DfsnAccess`), access-based enumeration, site

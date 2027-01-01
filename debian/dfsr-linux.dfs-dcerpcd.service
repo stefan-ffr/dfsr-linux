@@ -8,6 +8,8 @@ Before=smbd.service dfsnd.service
 # Otherwise smbd starts them itself. Set this to let the Windows tools manage
 # the namespaces on this server, see README.md.
 ExecCondition=/bin/sh -c "testparm -s --parameter-name='rpc start on demand helpers' 2>/dev/null | grep -qix no"
+# One that smbd started before this setting would stay and keep its lock
+ExecStartPre=-/usr/bin/pkill --full "^/usr/libexec/samba/samba-dcerpcd .*--np-helper"
 ExecStart=/usr/libexec/samba/samba-dcerpcd --foreground --no-process-group \
     /usr/share/dfsr-linux/samba/rpcd_classic \
     /usr/share/dfsr-linux/samba/rpcd_fsrvp \

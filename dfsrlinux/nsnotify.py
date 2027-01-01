@@ -5,10 +5,14 @@ of its own, because Samba's libraries stop all threads while they wait for a
 server that does not answer. Arguments: smb.conf, \\\\domain\\namespace, host.
 """
 
+import re
 import sys
 
 from . import dfsnm, ndr
 from .nsadmin import RESYNCHRONIZE
+
+
+HOST = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?\Z")
 
 
 def request(path):
@@ -20,15 +24,21 @@ def request(path):
 
 
 def main(smb_conf, path, host):
-    from samba.credentials import Credentials
+    from samba.credentials import (
+        MUST_USE_KERBEROS, SMB_SIGNING_REQUIRED, Credentials)
     from samba.dcerpc import base
 
     from .directory import load_smb_conf
 
+    if not HOST.match(host):  # it becomes part of a binding string
+        sys.exit("%r is not the name of a server" % host)
     lp = load_smb_conf(smb_conf or None)
     creds = Credentials()
     creds.guess(lp)
     creds.set_machine_account(lp)
+    # Whoever pretends to be the other server gets nothing to pass on.
+    creds.set_kerberos_state(MUST_USE_KERBEROS)
+    creds.set_smb_signing(SMB_SIGNING_REQUIRED)
     interface, version = dfsnm.INTERFACE
     connection = base.ClientConnection(
         "ncacn_np:%s[\\pipe\\netdfs]" % host, (str(interface), version),

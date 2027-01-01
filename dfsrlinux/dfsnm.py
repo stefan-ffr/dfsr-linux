@@ -129,6 +129,11 @@ def _blob(reader, size):
     return reader.bytes(size)
 
 
+def _printable(text):
+    """Nobody writes lines of their own into the log."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(text))
+
+
 class Handler:
     def __init__(self, management, changed=lambda notify: None):
         """management(sids) is a context manager that gives a Management.
@@ -156,11 +161,12 @@ class Handler:
                 return OK, function(management)
         except Refused as e:
             log.log(logging.WARNING if e.status == ACCESS_DENIED
-                    else logging.INFO,
-                    "%s: %s: refused: %s", identity.account, what, e)
+                    else logging.INFO, "%s: %s: refused: %s",
+                    *map(_printable, (identity.account, what, e)))
             return e.status, None
         except (DirectoryError, OSError, RuntimeError, ValueError) as e:
-            log.error("%s: %s: %s", identity.account, what, e)
+            log.error("%s: %s: %s",
+                      *map(_printable, (identity.account, what, e)))
             return INTERNAL_ERROR, None
 
     def _change(self, identity, writer, what, function):
@@ -170,7 +176,7 @@ class Handler:
 
         status, notify = self._try(identity, what, run)
         if status == OK:
-            log.warning("%s: %s", identity.account, what)
+            log.warning("%s: %s", *map(_printable, (identity.account, what)))
             self._changed(notify)
         writer.u32(status)
 
@@ -218,7 +224,8 @@ class Handler:
         try:
             settings = _read_settings(reader, reader.u32())
         except Refused as e:
-            log.info("%s: change %s: %s", identity.account, path, e)
+            log.info("%s: change %s: %s",
+                     *map(_printable, (identity.account, path, e)))
             writer.u32(e.status)
             return
         shown = {k: "..." if k == "descriptor" else v

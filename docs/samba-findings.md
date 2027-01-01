@@ -96,6 +96,13 @@ then connects to whatever listens on `<ncalrpc dir>/np/netdfs` and hands over th
 identity of the client ("named pipe auth", level 8 in Samba 4.22). This protocol
 is internal to Samba and can change.
 
+## No self-deleting objects
+
+Windows leaves a dynamic object with `entryTTL` in AD for a deleted folder of a
+namespace. A Samba DC refuses the attribute ("is constructed"). `dfsnd` then
+deletes without this note. Linux servers do not need it, they always read the
+whole namespace.
+
 ## Smaller traps in the Python bindings
 
 - `nTSecurityDescriptor` is missing without any error if the account may not read

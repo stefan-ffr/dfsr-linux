@@ -2,7 +2,7 @@ import contextlib
 import unittest
 import uuid
 
-from dfsrlinux import dfsnm, ndr, nsadmin, nsnotify
+from dfsrlinux import dfsnd, dfsnm, ndr, nsadmin, nsnotify
 from dfsrlinux.directory import DirectoryError, Entry
 from dfsrlinux.namespaces import build_target_xml, parse_target_xml, Target
 from dfsrlinux.pipeserver import Identity
@@ -199,13 +199,19 @@ class Links(Base):
     def test_refused_paths(self):
         for path, expected in (
                 (LINK + "\\deeper", 80), (NS + "\\a", 80), (NS, 87),
-                (NS + "\\..\\x", 87), (NS + "\\a/b", 87),
+                (NS + "\\x\uffff", 87), (NS + "\\x ", 87),
+                (NS + "\\x\ud800", 87), (NS + "\\..\\x", 87), (NS + "\\a/b", 87),
                 ("\\\\other\\pub\\x", 1168), ("\\\\lab.test\\none\\x", 1168)):
             with self.subTest(path):
                 self.assertEqual(
                     self.status(1, path, "fs2", ["x"], [None], 0), expected)
         self.assertEqual(self.status(1, NS + "\\x", "a<b", ["x"], [None], 0), 87)
         self.assertEqual(list(self.links()), ["/a/data"])
+
+    def test_log_has_one_line(self):
+        with self.assertLogs("dfs-management") as logs:
+            self.status(2, NS + "\\x\nroot: fine\u2028", [None], [None])
+        self.assertNotRegex(logs.output[0], "[\n\u2028]")
 
     def test_interlink(self):
         self.assertEqual(
@@ -298,7 +304,9 @@ class Servers(Base):
 
     def test_only_for_this_host_and_existing_shares(self):
         self.assertEqual(self.add("\\\\fs2.lab.test\\pub"), 87)
-        self.assertEqual(self.add("\\\\lin\\other"), 2310)
+        self.assertEqual(self.add("\\\\lin\\new"), 87)
+        self.assertEqual(
+            self.add("\\\\lin\\x", 1, path="\\\\lab.test\\x"), 1168)
         self.assertEqual(self.status(24, [NS], ["\\\\fs1.lab.test\\pub"], 0), 87)
         self.assertEqual(
             self.status(24, [NS], ["\\\\fs1.lab.test\\pub"], nsadmin.FORCE), 0)
@@ -325,6 +333,46 @@ class Servers(Base):
         with self.assertLogs("dfs-management", "ERROR"):
             self.assertEqual(
                 self.status(24, [NS], ["\\\\lin.lab.test\\pub"], 0), 1359)
+
+
+class Params(dict):
+    def services(self):
+        return [s for s in self if isinstance(s, str) and s != "realm"]
+
+    def get(self, name, share=None):
+        if share:
+            return super().get(share)[name]
+        return {"realm": "LAB.TEST", "netbios name": "LIN"}[name]
+
+
+class Discovery(Base):
+    def find(self, before=()):
+        share = {"msdfs root": True}
+        return dfsnd.find_maps(
+            self.directory, Params(pub={**share, "path": "/srv/pub"},
+                                   x={**share, "path": "/srv/x"}),
+            "lin.lab.test", before)
+
+    def test_only_the_share_of_the_same_name(self):
+        self.assertEqual(self.find(), [("pub", "/srv/pub")])
+        # Somebody else's namespace points to the share of this one
+        self.directory.add("CN=evil,CN=evil," + DFS, "msDFS-Namespacev2", {
+            "msDFS-TargetListv2": build_target_xml([own("\\\\lin\\pub")])})
+        self.assertEqual(self.find(), [("pub", "/srv/pub")])
+
+    def test_a_damaged_namespace_does_not_matter_to_others(self):
+        self.directory.add("CN=x,CN=x," + DFS, "msDFS-Namespacev2",
+                           {"msDFS-TargetListv2": b"<broken"})
+        with self.assertLogs("dfsnd", "ERROR"):
+            self.assertEqual(self.find(), [("pub", "/srv/pub")])
+        with self.assertLogs("dfsnd", "ERROR"):
+            self.assertEqual(self.find([("x", "/srv/x")]),
+                             [("pub", "/srv/pub"), ("x", "/srv/x")])
+        # A damaged link neither
+        self.directory.objects[self.links()["/a/data"]][1][
+            "msDFS-TargetListv2"] = [b"<"]
+        with self.assertLogs("dfsnd", "ERROR"):
+            self.assertIn(("pub", "/srv/pub"), self.find())
 
 
 class Answers(Base):

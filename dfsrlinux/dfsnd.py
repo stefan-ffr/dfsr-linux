@@ -27,7 +27,7 @@ from .admin import WritableDirectory
 from .directory import (Directory, DirectoryError, DomainControllers,
                         load_smb_conf)
 from .linktree import LinkTree
-from .namespaces import list_namespaces, read_namespace
+from .namespaces import list_namespaces, read_namespace, read_root_targets
 
 log = logging.getLogger("dfsnd")
 
@@ -66,32 +66,43 @@ def dfs_shares(lp):
             and os.path.isabs(lp.get("path", name) or "")}
 
 
-def find_maps(directory, lp, host):
-    """[(namespace, directory)] for which AD names this host."""
+def find_maps(directory, lp, host, before=()):
+    """[(namespace, directory)] for which AD names this host. before: the last
+    answer, which stays for a namespace that cannot be read."""
     names = own_names(lp, host)
     shares = {name.lower(): path for name, path in dfs_shares(lp).items()}
     maps = []
     for name in list_namespaces(directory):
+        # Only the share of the same name. Otherwise whoever manages another
+        # namespace could put links into this one.
+        path = shares.get(name.lower())
+        if not path:
+            continue
         try:
-            targets = read_namespace(directory, name).targets
+            targets = read_root_targets(directory, name)
         except DirectoryError as e:
-            raise DirectoryError("cannot tell who serves %s: %s" % (name, e)) from e
-        for target in targets:
-            server, _, share = target.path.strip("\\").partition("\\")
-            if server.lower() in names and share.lower() in shares:
-                maps.append((name, shares[share.lower()]))
-                break
+            log.error("cannot tell who serves %s: %s", name, e)
+            maps += [m for m in before if m == (name, path)]
+            continue
+        if any(server.lower() in names and share.lower() == name.lower()
+               for server, _, share in (
+                   t.path.strip("\\").partition("\\") for t in targets)):
+            maps.append((name, path))
     return maps
+
+
+def last_maps(state_dir):
+    try:
+        with open(os.path.join(state_dir, "maps.json"), encoding="utf-8") as f:
+            return [tuple(m) for m in json.load(f)]
+    except FileNotFoundError:
+        return []
 
 
 def clean_up(maps, state_dir):
     """Remove the links of namespaces that are no longer served."""
     path = os.path.join(state_dir, "maps.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            before = [tuple(m) for m in json.load(f)]
-    except FileNotFoundError:
-        before = []
+    before = last_maps(state_dir)
     for name, root in before:
         if (name, root) not in maps:
             log.info("%s is no longer served", name)
@@ -164,7 +175,9 @@ def main(argv=None):
         signal.signal(sig, lambda *_: (stop.set(), threading.Thread(
             target=wake.set).start()))
 
-    controllers = DomainControllers(args.dc)
+    # As the servers of Windows do. Another domain controller may not have a
+    # change yet that somebody has just announced.
+    controllers = DomainControllers(args.dc, writing=True)
     pipe = None
     management = not (args.once or args.dry_run) and manageable(
         load_smb_conf(args.smb_conf))
@@ -178,7 +191,8 @@ def main(argv=None):
         try:
             dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
             directory = Directory(dc, lp, creds)
-            maps = args.maps or find_maps(directory, lp, args.host)
+            maps = args.maps or find_maps(
+                directory, lp, args.host, last_maps(args.state_dir))
             ok = sync_once(directory, maps, args.state_dir, args.host,
                            args.dry_run)
             if not args.maps and not args.dry_run:

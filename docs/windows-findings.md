@@ -133,6 +133,8 @@ of `dfsnd`. They only differ in the numbers of pointers.
   NetrDfsGetInfo returns a GUID of zeros. The size of the metadata is 0.
 - A removed link leaves a dynamic object `deletedlink-<GUID>`. A link that is
   moved keeps its object. A link to another namespace gets `Interlink=on`.
+- Servers of a namespace read it from the PDC emulator, unless root scalability is
+  on. `dfsnd` always does.
 - After a change, the server calls NetrDfsSetInfo with
   DFS_VOLUME_STATE_RESYNCHRONIZE on the others, with the path
   `\\<server>\<namespace>`. Windows accepts the same from `dfsnd` and shows the

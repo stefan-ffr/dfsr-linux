@@ -38,7 +38,8 @@ ATTRIBUTES = [
     "msDFS-Ttlv2", "msDFS-LinkPathv2", "msDFS-LinkIdentityGUIDv2",
     "msDFS-NamespaceIdentityGUIDv2", "msDFS-LinkSecurityDescriptorv2"]
 DELETED_LINK_TTL = 86400
-ILLEGAL = re.compile(r'[/:*?"<>|\x00-\x1f]')
+# Not possible in names, or not in XML
+ILLEGAL = re.compile('[/:*?"<>|\x00-\x1f\ud800-\udfff\ufffe\uffff]')
 
 log = logging.getLogger("dfs-management")
 Item = namedtuple("Item", "path comment state timeout guid flags descriptor "
@@ -57,7 +58,7 @@ def split_path(path):
     while text.startswith("\\") and len(path) - len(text) < 2:
         text = text[1:]  # the tools also send one of them, or none
     parts = text.split("\\")
-    if (len(parts) < 2 or not all(parts)
+    if (len(parts) < 2 or not all(parts) or text != text.strip()
             or ILLEGAL.search(text) or {".", ".."} & set(parts)):
         raise Refused(INVALID_PARAMETER, "unexpected path %r" % path)
     return parts[0], parts[1], "\\".join(parts[2:])
@@ -175,7 +176,7 @@ class Management:
         if host.lower() not in self._domains | self._names:
             raise Refused(NOT_FOUND, "%s is another domain" % host)
         root = self._find(name)
-        if not root or not any(self._here(t.path) for t in root.targets):
+        if not root or not self._serves(name, root.targets):
             raise Refused(NOT_FOUND, "%s is not served here" % name)
         link = None
         if rest:
@@ -196,9 +197,11 @@ class Management:
             raise Refused(NOT_FOUND, "no anchor for %s" % path)
         return opened
 
-    def _here(self, target):
-        host, share = _share(target)
-        return host.lower() in self._names and share.lower() in self._shares
+    def _serves(self, name, targets):
+        """In the share of the same name, as in dfsnd.find_maps"""
+        return name.lower() in self._shares and any(
+            host.lower() in self._names and share.lower() == name.lower()
+            for host, share in (_share(t.path) for t in targets))
 
     def _same(self, one, other):
         """The same target? This host has a long and a short name."""
@@ -233,8 +236,12 @@ class Management:
         self._reader()
         found = []
         for name in namespaces.list_namespaces(self.directory):
-            root = namespaces.read_namespace(self.directory, name)
-            if any(self._here(t.path) for t in root.targets):
+            try:
+                root = namespaces.read_namespace(self.directory, name, False)
+            except DirectoryError as e:
+                log.error("cannot tell who serves %s: %s", name, e)
+                continue
+            if self._serves(root.name, root.targets):
                 found.append("\\%s\\%s" % (self._realm, root.name))
         return found
 
@@ -249,6 +256,9 @@ class Management:
             raise Refused(INVALID_PARAMETER, "%s is not this server" % host)
         if flags:
             raise Refused(INVALID_PARAMETER, "unexpected flags")
+        if share.lower() != name.lower():
+            raise Refused(INVALID_PARAMETER,
+                          "the share must be called %s as well" % name)
         if version not in (0, 2) or new and version != 2:
             raise Refused(NOT_SUPPORTED, "version %d" % version)
         root = self._find(name)
