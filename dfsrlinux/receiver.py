@@ -792,6 +792,9 @@ class Receiver:
                 os.rename(new, staged, src_dir_fd=staging, dst_dir_fd=staging)
             if self._exists(update.name, parent):
                 self._keep_foreign(update.name, parent)
+            # The state must not survive a power failure without the object,
+            # or the scanner would report it as deleted.
+            os.fsync(staging)
             self.state.put(update, PRESENT)
             os.rename(staged, update.name, src_dir_fd=staging, dst_dir_fd=parent)
             # If a power failure undoes this, the object is found in staging and
@@ -1160,6 +1163,7 @@ class Receiver:
         if not self._staged(update.uid):
             # Otherwise the scanner would think that it was deleted.
             os.mkdir(key(update.uid), 0o700, dir_fd=self._staging_fd)
+        os.fsync(self._staging_fd)  # as in _store()
         # Its permissions may be older than this version.
         self.state.commit([(kept, PRESENT, None)], version,
                           incomplete=update.uid)

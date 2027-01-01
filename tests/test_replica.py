@@ -574,6 +574,28 @@ class TwoWay(unittest.TestCase):
             self.assertFalse(self.a.scanner.more)
         self.sync()
 
+    def test_object_is_on_disk_before_the_state_knows_it(self):
+        self.a.write("file", b"x")
+        os.mkdir(self.a.path("dir"))
+        self.a.scanner.scan()
+        steps, target = [], self.b.receiver
+        sync, put = os.fsync, target.state.put
+
+        def spy(fd):
+            steps.append("sync" if fd == target._staging_fd else "other")
+            sync(fd)
+
+        def put_spy(*args):
+            steps.append("put")
+            put(*args)
+        with mock.patch.object(os, "fsync", spy), \
+                mock.patch.object(target.state, "put", put_spy):
+            self.assertEqual(self.b.fetch_from(self.a), (2, 0, 0, 0))
+        # The second put only adds what is known after the final rename.
+        self.assertEqual([s for s in steps if s != "other"][:6],
+                         ["sync", "put", "put"] * 2)
+        self.assertGreaterEqual(steps.count("other"), 2)
+
     def test_directories_moved_into_each_other(self):
         for name in "x", "y":
             os.mkdir(self.a.path(name))

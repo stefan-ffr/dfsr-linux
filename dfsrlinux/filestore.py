@@ -328,10 +328,7 @@ class ObjectWriter:
         attributes |= DIRECTORY if self._directory else 0
         self._xattr("user.DOSATTRIB", dos_attributes(attributes, meta.created))
         os.utime(self._fd, ns=self.times)
-        # A directory has no data, and file systems keep the order of everything
-        # else: whatever survives a power failure later includes this.
-        if not self._directory:
-            os.fsync(self._fd)
+        os.fsync(self._fd)
 
     @property
     def identity(self):
