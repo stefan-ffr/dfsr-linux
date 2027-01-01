@@ -12,20 +12,21 @@ class WatchConfig(unittest.TestCase):
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
         service = sync.Service(None)
-        service.config = "old"
+        service.config = {}
+        service._reload = mock.Mock()
         clock = iter(range(0, 10 ** 9, 3600))
         with mock.patch.object(service, "read_config", side_effect=answers), \
-                mock.patch.object(sync.time, "sleep"), \
                 mock.patch.object(sync.time, "monotonic", lambda: next(clock)):
             service._watch_config()
+        return service._end.get_nowait()
 
     def test_a_clear_no_ends_the_service(self):
         with self.assertRaises(adconfig.NotConfigured):
-            self.watch("old", adconfig.NotConfigured("not a member"))
+            self.watch({}, adconfig.NotConfigured("not a member"))
 
     def test_a_change_ends_the_service(self):
-        with self.assertRaisesRegex(ReceiveError, "has changed"):
-            self.watch(DirectoryError("no answer"), "old", "new")
+        self.assertIs(self.watch(DirectoryError("no answer"), {}, {"new": 1}),
+                      sync.RESTART)
 
     def test_no_answer_ends_the_service_in_the_end(self):
         with self.assertRaisesRegex(ReceiveError, "not confirmed"):
@@ -43,6 +44,7 @@ class ReadConfig(unittest.TestCase):
         login = mock.Mock(), mock.MagicMock(), None, None
         with mock.patch.object(service, "_login", return_value=login), \
                 mock.patch.object(sync, "Directory"), \
+                mock.patch.object(adconfig, "subscriptions", return_value=[]), \
                 mock.patch.object(service, "_read_folder", side_effect=answers):
             return service.read_config()
 

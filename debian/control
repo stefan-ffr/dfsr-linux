@@ -11,7 +11,7 @@ Package: dfsr-linux
 Architecture: all
 Depends: ${misc:Depends}, ${python3:Depends},
  python3 (>= 3.11), python3-dnspython, python3-gssapi, python3-samba,
- samba, samba-dsdb-modules, samba-vfs-modules
+ samba, samba (>= 2:4.20) | samba-vfs-modules, samba-dsdb-modules
 Recommends: krb5-user
 Description: DFS Replication and DFS namespaces for Samba
  Makes a Samba server a member of Active Directory replication groups (DFS-R,

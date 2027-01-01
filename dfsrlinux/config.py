@@ -11,9 +11,13 @@
 
     [sysvol]                        ; on a Samba domain controller
     sysvol = yes
+
+With "base directory = /srv/dfsr" in [global], folders can also be set up with
+the Windows tools alone: D:\\Data in AD is /srv/dfsr/Data here.
 """
 
 import configparser
+import hashlib
 import os
 import re
 import socket
@@ -21,6 +25,7 @@ from collections import namedtuple
 
 from . import adconfig, frstrans
 from .directory import DirectoryError, load_smb_conf
+from .receiver import STAGING
 
 PATH = "/etc/dfsr-linux/dfsr-linux.conf"
 STATE_DIRECTORY = "/var/lib/dfsr-linux"
@@ -29,9 +34,11 @@ CONFLICT_SIZE = 4096  # MB, the default of Windows
 Folder = namedtuple("Folder", "name group folder path share state primary sysvol "
                     "conflict_size")
 Settings = namedtuple("Settings", "dc partner host smb_conf keytab port "
-                      "endpoint_mapper transfers scan_interval timeout folders")
+                      "endpoint_mapper transfers scan_interval timeout folders "
+                      "base", defaults=[None])
 GLOBAL = ("dc", "partner", "host", "smb conf", "keytab", "port",
-          "endpoint mapper", "transfers", "scan interval", "timeout")
+          "endpoint mapper", "transfers", "scan interval", "timeout",
+          "base directory")
 FOLDER = ("group", "folder", "path", "share", "state", "primary", "sysvol",
           "conflict size")
 
@@ -83,8 +90,13 @@ def parse(text, where="configuration"):
     smb_conf = general.get("smb conf")
     folders = [_folder(parser[name], smb_conf) for name in parser.sections()
                if name != "global"]
+    base = general.get("base directory")
+    if base is not None and (not os.path.isabs(base)
+                             or os.path.realpath(base) == "/"):
+        raise ConfigError("[global] base directory must be an absolute path, "
+                          "and not /")
     return settings(
-        folders,
+        folders, base=base,
         dc=general.get("dc", "").split() or None,
         partner=general.get("partner", "").split() or None,
         host=general.get("host"), smb_conf=smb_conf,
@@ -150,29 +162,82 @@ def _sysvol(smb_conf):
             "share": "sysvol"}
 
 
+def check_apart(folder, others):
+    """Two folders must not have anything in common."""
+    def below(path, root):
+        return (os.path.realpath(path) + os.sep).startswith(
+            os.path.realpath(root) + os.sep)
+
+    if below(folder.state, folder.path):
+        raise ConfigError("the state file of [%s] must be outside of it"
+                          % folder.name)
+    for other in others:
+        if os.path.realpath(folder.state) == os.path.realpath(other.state):
+            raise ConfigError("[%s] and [%s] have the same state file"
+                              % (other.name, folder.name))
+        if ((folder.group.lower(), folder.folder.lower())
+                == (other.group.lower(), other.folder.lower())):
+            raise ConfigError("[%s] and [%s] have the same group and folder"
+                              % (other.name, folder.name))
+        for inner, outer in ((folder, other), (other, folder)):
+            if below(inner.path, outer.path):
+                raise ConfigError("[%s] is inside of [%s]"
+                                  % (inner.name, outer.name))
+            if below(inner.state, outer.path):
+                raise ConfigError("the state file of [%s] must be outside of "
+                                  "[%s]" % (inner.name, outer.name))
+
+
+def local_path(base, path):
+    """Where a path of the Windows tools is on this server: below base.
+
+    Whoever may configure DFS-R in AD must not choose any other directory."""
+    drive, parts = path[:3], path[3:].rstrip("\\").split("\\")
+    if not re.fullmatch(r"[A-Za-z]:\\", drive) or any(
+            not part or part.endswith((".", " ")) or part == STAGING
+            or re.search(r'[\x00-\x1f/:*?"<>|]', part) for part in parts):
+        raise ConfigError("%r is not a path like D:\\Data" % path)
+    base = os.path.realpath(base)
+    found = os.path.join(base, *parts)
+    if os.path.realpath(found) != found:
+        raise ConfigError("%s leads through a link" % found)
+    return found
+
+
+def from_directory(subscription, base, smb_conf=None):
+    """The Folder for an entry in AD."""
+    # Windows tools cannot set a path for a Samba server, see docs/samba-findings.
+    path = local_path(base, subscription.path or "D:\\%s\\%s" % (
+        subscription.group, subscription.folder))
+    lp = load_smb_conf(smb_conf)
+    shares = []
+    for share in lp.services():
+        root = lp.get("path", share)
+        if root and "%" not in root and os.path.isabs(root):
+            root = os.path.realpath(root)
+            if (path + os.sep).startswith(root.rstrip(os.sep) + os.sep):
+                shares.append((len(root), share))
+    if not shares:
+        raise ConfigError("no share in smb.conf contains %s" % path)
+    size = subscription.conflict_size
+    # Another path is another copy, which starts from the beginning.
+    state = "ad-%s-%s.db" % (subscription.folder_guid,
+                             hashlib.sha256(os.fsencode(path)).hexdigest()[:12])
+    return Folder(
+        name="%s/%s" % (subscription.group, subscription.folder),
+        group=subscription.group, folder=subscription.folder, path=path,
+        share=max(shares)[1], state=os.path.join(STATE_DIRECTORY, state),
+        primary=subscription.primary, sysvol=False,
+        conflict_size=CONFLICT_SIZE if size is None else size)
+
+
 def settings(folders, *, host=None, keytab=None, port=0, endpoint_mapper=None,
              smb_conf=None, **values):
     """Check the folders against each other and fill in global defaults."""
-    if not folders:
+    if not folders and not values.get("base"):
         raise ConfigError("no folder is configured")
-    for what, key in (
-            ("state file", lambda f: os.path.realpath(f.state)),
-            ("group and folder", lambda f: (f.group.lower(), f.folder.lower()))):
-        seen = {}
-        for f in folders:
-            other = seen.setdefault(key(f), f)
-            if other is not f:
-                raise ConfigError("[%s] and [%s] have the same %s"
-                                  % (other.name, f.name, what))
-    for f in folders:
-        root = os.path.realpath(f.path) + os.sep
-        for other in folders:
-            if other is not f and (os.path.realpath(other.path)
-                                   + os.sep).startswith(root):
-                raise ConfigError("[%s] is inside of [%s]" % (other.name, f.name))
-            if os.path.realpath(other.state).startswith(root):
-                raise ConfigError("the state file of [%s] must be outside of "
-                                  "[%s]" % (other.name, f.name))
+    for i, one in enumerate(folders):
+        check_apart(one, folders[:i])
     if any(f.sysvol for f in folders):  # so this is a domain controller
         keytab = keytab or load_smb_conf(smb_conf).private_path("secrets.keytab")
         port = port or frstrans.DC_PORT

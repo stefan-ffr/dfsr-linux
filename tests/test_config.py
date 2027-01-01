@@ -1,8 +1,11 @@
 import os
+import shutil
 import tempfile
 import unittest
+from unittest import mock
+from uuid import uuid4
 
-from dfsrlinux import config
+from dfsrlinux import adconfig, config
 
 GOOD = """
 [data]
@@ -73,6 +76,52 @@ primary = yes
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(config.ConfigError, "cannot read"):
                 config.read(os.path.join(directory, "missing"))
+
+
+class FromDirectory(unittest.TestCase):
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base)
+
+    def test_paths_stay_below_the_base_directory(self):
+        self.assertEqual(config.local_path(self.base, "D:\\Daten\\Büro 1\\"),
+                         self.base + "/Daten/Büro 1")
+        os.symlink("/etc", self.base + "/link")
+        for path in ("", "D:", "D:\\", "/etc", "\\\\host\\share", "D:\\..\\etc",
+                     "D:\\a\\..\\..\\b", "D:\\a/../../b", "D:\\.", "D:\\a\0b",
+                     "D:\\a\\\\b", "D:\\link", "D:\\link\\x", "D:\\.dfsr-staging",
+                     "D:\\a:b", "D:\\a\nb"):
+            with self.subTest(path), self.assertRaises(config.ConfigError):
+                config.local_path(self.base, path)
+
+    def test_the_closest_share_is_used(self):
+        paths = {"global": "", "homes": "/home/%U", "all": "/",
+                 "base": self.base, "one": self.base + "/one",
+                 "on": self.base + "/on"}
+        lp = mock.Mock(services=lambda: list(paths),
+                       get=lambda name, share: paths[share])
+        entry = adconfig.Subscription("RG", "f", uuid4(), "D:\\one\\f", True,
+                                      False, True, None)
+        with mock.patch.object(config, "load_smb_conf", return_value=lp):
+            found = config.from_directory(entry, self.base)
+            self.assertEqual((found.share, found.primary, found.conflict_size),
+                             ("one", True, 4096))
+            other = config.from_directory(entry._replace(path="D:\\two"), self.base)
+            self.assertEqual(other.share, "base")
+            self.assertNotEqual(other.state, found.state)
+            self.assertEqual(
+                config.from_directory(entry._replace(path=None), self.base).path,
+                self.base + "/RG/f")
+            with self.assertRaises(config.ConfigError):
+                config.from_directory(
+                    entry._replace(path=None, group=".."), self.base)
+            inner = config.from_directory(
+                entry._replace(path="D:\\one\\f\\x", folder="g"), self.base)
+            with self.assertRaisesRegex(config.ConfigError, "inside"):
+                config.check_apart(inner, [found])
+            del paths["all"], paths["base"]
+            with self.assertRaisesRegex(config.ConfigError, "no share"):
+                config.from_directory(entry._replace(path="D:\\two"), self.base)
 
 
 if __name__ == "__main__":

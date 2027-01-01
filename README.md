@@ -99,6 +99,26 @@ dfsr-sync --check
 systemctl start dfsr-sync     # or: dfsr-sync --verbose
 ```
 
+#### Setting up folders in AD only
+
+With `base directory = /srv/dfsr` in `[global]`, a new member needs no section of
+its own. The service looks at its membership in AD every five minutes, or at once
+after `systemctl reload dfsr-sync`, creates the directory and starts:
+
+```powershell
+New-DfsReplicationGroup RG; New-DfsReplicatedFolder -GroupName RG -FolderName data
+Add-DfsrMember RG -ComputerName fs1, linux1
+Add-DfsrConnection RG -SourceComputerName fs1 -DestinationComputerName linux1
+Set-DfsrMembership RG -FolderName data -ComputerName fs1 -ContentPath D:\Data -PrimaryMember $true
+```
+
+The directory on Linux is `/srv/dfsr/RG/data`, because `Set-DfsrMembership` and DFS
+Management refuse a path for a Samba server (see
+[samba-findings.md](docs/samba-findings.md)). `dfsr-admin add-member --path
+'data=D:\Data'` can set one; it then means `/srv/dfsr/Data`. Nobody can choose a
+directory outside of the base directory in AD. A Samba share must contain it.
+Read-only members are not supported and are refused.
+
 `--check` changes nothing; it looks for each folder in AD and prints its partners.
 One process serves all folders. For a single
 folder, the arguments of `dfsr-receive` still work, without `--watch`.

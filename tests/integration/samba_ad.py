@@ -220,6 +220,21 @@ class SambaAD(unittest.TestCase):
             self.directory.base_dn, "sub", "(msDFSR-RootPath=*)",
             ["msDFSR-StagingPath"])]
         self.assertEqual(paths, ["D:\\Data\\DfsrPrivate\\Staging"])
+        found = {s.folder: s for s in
+                 adconfig.subscriptions(self.directory, "fs1")}
+        self.assertEqual(set(found), {"one", "two"})
+        self.assertEqual(found["one"][3:], ("D:\\Data", True, False, False, 4096))
+        self.assertIsNone(found["two"].path)
+        for host in ("fs1", "deb1"):
+            self.run_admin("set-primary", name, host, "--folder", "one")
+            self.assertEqual("", self.run_admin("set-primary", name, host,
+                                                "--folder", "one"))
+            self.assertEqual(
+                [(h, s.folder) for h in ("fs1", "deb1") for s in
+                 adconfig.subscriptions(self.directory, h) if s.primary],
+                [(host, "one")])
+        self.assertEqual(found["one"].folder_guid,
+                         [f.guid for f in p.folders if f.name == "one"][0])
 
         # Repeating changes nothing, and a disabled connection is enabled.
         self.assertEqual("", self.run_admin("create-group", name, "--folder", "one"))

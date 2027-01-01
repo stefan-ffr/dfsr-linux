@@ -16,6 +16,9 @@ Connection = namedtuple("Connection", "guid enabled dn", defaults=[None])
 Partnership = namedtuple(
     "Partnership", "group_name group_guid folders inbound outbound")
 
+Subscription = namedtuple("Subscription", "group folder folder_guid path enabled "
+                          "read_only primary conflict_size")
+
 
 class NotConfigured(DirectoryError):
     """The directory answered, and the answer is no."""
@@ -100,6 +103,45 @@ def find_group(directory, name):
         raise NotConfigured("replication group %r: %d matches"
                             % (name, len(groups)))
     return groups[0]
+
+
+def _true(entry, name):
+    return entry.text(name, "FALSE").upper() == "TRUE"
+
+
+def subscriptions(directory, host):
+    """The replicated folders this computer takes part in, and how."""
+    groups = {guid(e): e for e in directory.search(
+        settings_dn(directory), "one", "(objectClass=msDFSR-ReplicationGroup)",
+        ["objectGUID", "name"])}
+    found = []
+    for e in directory.search(
+            _computer_dn(directory, host), "sub",
+            "(objectClass=msDFSR-Subscription)",
+            ["msDFSR-ContentSetGuid", "msDFSR-ReplicationGroupGuid",
+             "msDFSR-RootPath", "msDFSR-Enabled", "msDFSR-ReadOnly",
+             "msDFSR-Options", "msDFSR-ConflictSizeInMb"]):
+        try:
+            group_guid, folder_guid = (
+                UUID(bytes_le=e.raw(name) or b"") for name in
+                ("msDFSR-ReplicationGroupGuid", "msDFSR-ContentSetGuid"))
+            options = int(e.text("msDFSR-Options", "0"))
+            size = e.text("msDFSR-ConflictSizeInMb")
+            size = None if size is None else max(0, int(size))
+        except ValueError:
+            log.warning("ignored %s: invalid values", e.dn)
+            continue
+        group = groups.get(group_guid)
+        names = [] if group is None else [
+            f.text("name") for f in directory.search(
+                group.dn, "sub", "(objectClass=msDFSR-ContentSet)",
+                ["objectGUID", "name"]) if guid(f) == folder_guid]
+        if names:  # otherwise what is left of a deleted folder
+            found.append(Subscription(
+                group.text("name"), names[0], folder_guid,
+                e.text("msDFSR-RootPath"), _true(e, "msDFSR-Enabled"),
+                _true(e, "msDFSR-ReadOnly"), bool(options & 1), size))
+    return sorted(found, key=lambda s: str(s.folder_guid))
 
 
 def partner_hosts(directory, group_name, own_host):

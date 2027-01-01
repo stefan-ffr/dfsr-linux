@@ -39,8 +39,11 @@ CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
 ERRORS = (DirectoryError, ReceiveError, frstrans.FrsError, RuntimeError,
           OSError, ValueError)
 
+RESTART = object()  # a reason to end: begin again with a new configuration
+
 log = logging.getLogger("dfsr-sync")
-Found = collections.namedtuple("Found", "group folder inbound partners")
+# local: the config.Folder
+Found = collections.namedtuple("Found", "group folder inbound partners local")
 
 
 def main(argv=None):
@@ -116,6 +119,7 @@ class Service:
         self._directory_lock = threading.Lock()
         self._controllers = (DomainControllers(settings.dc) if settings else None)
         self.receivers = {}  # {folder name: Receiver}
+        self._reload = threading.Event()  # do not wait for CONFIG_INTERVAL
 
     # --- Active Directory ---
 
@@ -129,19 +133,44 @@ class Service:
             lp, tickets, creds, dc = self._login()
             with tickets:
                 directory = Directory(dc, lp, creds)
-                found = {}
-                for folder in self.settings.folders:
+                subscriptions = adconfig.subscriptions(
+                    directory, self.settings.host)
+                folders = list(self.settings.folders)
+                found, problem = {}, None
+                if self.settings.base:
+                    folders += self._folders_from_directory(subscriptions)
+                for folder in folders:
                     try:
                         found[folder.name] = self._read_folder(
-                            directory, lp.get("realm").upper(), folder)
+                            directory, lp.get("realm").upper(), folder,
+                            subscriptions)
                     except adconfig.NotConfigured as e:
                         problem = e
                         log.warning("not replicated: %s", e)
                 if not found:
-                    raise problem
+                    raise problem or adconfig.NotConfigured(
+                        "no folder for this server in Active Directory")
                 return found
 
-    def _read_folder(self, directory, realm, folder):
+    def _folders_from_directory(self, subscriptions):
+        """What was set up with the Windows tools, below the base directory."""
+        folders = []
+        own = {(f.group.lower(), f.folder.lower()) for f in self.settings.folders}
+        for s in subscriptions:
+            if (s.group.lower(), s.folder.lower()) in own or not s.enabled:
+                continue
+            if s.group == adconfig.SYSVOL_GROUP:
+                continue
+            try:
+                folder = config.from_directory(s, self.settings.base,
+                                               self.settings.smb_conf)
+                config.check_apart(folder, self.settings.folders + folders)
+                folders.append(folder)
+            except config.ConfigError as e:
+                log.warning("not replicated: [%s/%s] %s", s.group, s.folder, e)
+        return folders
+
+    def _read_folder(self, directory, realm, folder, subscriptions):
         """inbound: {partner: connection}, partners: see server.Handler"""
         own = self.settings.host
         inbound, partners, found = {}, {}, None
@@ -171,7 +200,15 @@ class Service:
         if not inbound and not partners:
             raise adconfig.NotConfigured("[%s] no enabled connection with a partner"
                                          % folder.name)
-        return Found(found.group_guid, guids[0], inbound, partners)
+        for s in subscriptions:
+            if s.folder_guid == guids[0] and not s.enabled:
+                raise adconfig.NotConfigured("[%s] is disabled for this server"
+                                             % folder.name)
+            if s.folder_guid == guids[0] and s.read_only:
+                raise adconfig.NotConfigured(
+                    "[%s] is read-only for this server, which is not supported"
+                    % folder.name)
+        return Found(found.group_guid, guids[0], inbound, partners, folder)
 
     # --- threads ---
 
@@ -310,7 +347,16 @@ class Service:
     def _watch_config(self):
         confirmed = time.monotonic()
         while True:
-            time.sleep(CONFIG_INTERVAL)
+            self._reload.wait(CONFIG_INTERVAL)
+            self._reload.clear()
+            for name in set(self.config) - set(self.receivers):
+                try:
+                    self._open(self.config[name])
+                except ERRORS as e:
+                    log.error("[%s] is not replicated: %s", name, e)
+                else:
+                    log.info("[%s] can be used again", name)
+                    return self._end.put(RESTART)
             try:
                 found = self.read_config()
             except adconfig.NotConfigured:
@@ -323,7 +369,8 @@ class Service:
                 continue
             confirmed = time.monotonic()
             if found != self.config:
-                raise ReceiveError("the configuration has changed")
+                log.info("the configuration has changed")
+                return self._end.put(RESTART)
 
     # --- service ---
 
@@ -331,6 +378,8 @@ class Service:
         """{(partner, group, connection): {folder: (name, Receiver)}}"""
         found = {}
         for name, entry in self.config.items():
+            if name not in self.receivers:
+                continue
             for host, connection in entry.inbound.items():
                 found.setdefault((host, entry.group, connection), {})[
                     entry.folder] = name, self.receivers[name]
@@ -344,45 +393,79 @@ class Service:
             if folder.share not in services:
                 raise ReceiveError("[%s] share %s is not in smb.conf"
                                    % (folder.name, folder.share))
-        config = self.read_config()
-        for name, found in config.items():
+        configured = self.read_config()
+        for name, found in configured.items():
+            if found.local not in self.settings.folders:
+                print("[%s] from AD: path %s, share %s"
+                      % (name, found.local.path, found.local.share))
             print("[%s] receives from: %s" % (
                 name, ", ".join(sorted(found.inbound)) or "nobody"))
             print("[%s] sends to: %s" % (name, ", ".join(sorted(
                 {p.split("$")[0].lower() for _, p in found.partners.values()}))
                 or "nobody"))
-        return 0 if len(config) == len(self.settings.folders) else 1
+        return 0 if all(f.name in configured for f in self.settings.folders) else 1
 
-    def run(self):
-        settings = self.settings
-        locks = []
-        for folder in settings.folders:
-            _check_paths(folder)
+    def _open(self, found):
+        """The Receiver of one folder."""
+        folder = found.local
+        if folder not in self.settings.folders and not os.path.exists(folder.state):
+            # New in AD. Later, a missing directory is a missing mount.
+            if not os.path.isdir(self.settings.base):
+                raise ReceiveError("%s is not a directory" % self.settings.base)
+            os.makedirs(folder.path, exist_ok=True)
+        _check_paths(folder)
+        with contextlib.ExitStack() as stack:
             lock = os.open(folder.state + ".lock",
                            os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-            locks.append(lock)
+            stack.callback(os.close, lock)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ReceiveError("[%s] another instance is running"
-                                   % folder.name) from None
+                raise ReceiveError("another instance is running") from None
+            acls = SambaAcls(load_smb_conf(self.settings.smb_conf), folder.share)
+            state = stack.enter_context(contextlib.closing(State(folder.state)))
+            receiver = Receiver(os.path.realpath(folder.path), state,
+                                found.folder, acls)
+            stack.pop_all()  # open until the end of the process
+        return receiver
+
+    def _wait_for_config(self):
+        """With a base directory, an empty configuration is not an error."""
+        while True:
+            try:
+                return self.read_config()
+            except adconfig.NotConfigured as e:
+                if not self.settings.base:
+                    raise
+                log.warning("%s; looking again in %d seconds", e, CONFIG_INTERVAL)
+            self._reload.wait(CONFIG_INTERVAL)
+            self._reload.clear()
+
+    def run(self):
+        settings = self.settings
+        # In a thread, because this one may be waiting for the same event.
+        signal.signal(signal.SIGHUP, lambda *_: threading.Thread(
+            target=self._reload.set).start())
 
         # Two descriptors per connection of a partner, one per open file.
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
-        self.config = self.read_config()
-        folders = [f for f in settings.folders if f.name in self.config]
+        self.config = self._wait_for_config()
         os.sync()  # new names of an interrupted run may not be on disk yet
-        lp = load_smb_conf(settings.smb_conf)
-        partners, offered = {}, {}
-        for folder in folders:
-            found = self.config[folder.name]
-            receiver = Receiver(os.path.realpath(folder.path), State(folder.state),
-                                found.folder, SambaAcls(lp, folder.share))
-            self.receivers[folder.name] = receiver
+        partners, offered, folders = {}, {}, []
+        for name, found in self.config.items():
+            try:
+                receiver = self._open(found)
+            except ERRORS as e:
+                log.error("[%s] is not replicated: %s", name, e)
+                continue
+            folders.append(found.local)
+            self.receivers[name] = receiver
             partners.update(found.partners)
             offered[found.folder] = found.group, Replica(receiver)
+        if not folders:
+            raise ReceiveError("no folder can be used")
         if partners:
             handler = server.Handler(partners, offered)
             own = rpcserver.Server(frstrans.INTERFACE, handler, port=settings.port,
@@ -407,15 +490,17 @@ class Service:
                 log.warning("stopped in the middle of a transfer")
         if reason is None:
             return 0
+        if reason is RESTART:  # locks and connections end with this program
+            sys.stdout.flush()
+            os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
         raise ReceiveError(reason)
 
 
 def _check_paths(folder):
     if not os.path.isdir(folder.path):
-        raise ReceiveError("[%s] %s is not a directory" % (folder.name, folder.path))
+        raise ReceiveError("%s is not a directory" % folder.path)
     if not os.path.isdir(os.path.dirname(folder.state)):
-        raise ReceiveError("[%s] %s does not exist"
-                           % (folder.name, os.path.dirname(folder.state)))
+        raise ReceiveError("%s does not exist" % os.path.dirname(folder.state))
 
 
 if __name__ == "__main__":

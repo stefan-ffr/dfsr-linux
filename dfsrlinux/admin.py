@@ -152,8 +152,8 @@ class Admin:
             self._subscribe(group, member, {})
 
     def add_member(self, group_name, host, paths=None):
-        """paths: {folder: path on a Windows server}. dfsr-sync gets its
-        directory on the command line."""
+        """paths: {folder: path on a Windows server}. dfsr-sync
+        uses it below its base directory, unless its own file says otherwise."""
         paths = {k.lower(): v for k, v in (paths or {}).items()}
         for path in paths.values():
             if not WINDOWS_PATH.match(path):
@@ -226,6 +226,38 @@ class Admin:
             if current.text(name) is None:
                 self.directory.replace(dn, name, value)
                 self.log("set %s of %s" % (name, dn))
+
+    def set_primary(self, group_name, host, folder=None):
+        """The files of this member start the replication, as with PrimaryMember
+        of Set-DfsrMembership. It only matters before the first complete copy."""
+        group = self.group(group_name)
+        computer = adconfig.find_computer(self.directory, host).dn.lower()
+        self._member(group, host)
+        folders = {adconfig.guid(f): f.text("name") for f in self.folders(group)
+                   if folder is None or f.text("name").lower() == folder.lower()}
+        if not folders:
+            raise adconfig.NotConfigured("no replicated folder named %s" % folder)
+        for member in self.members(group):
+            reference = member.text("msDFSR-ComputerReference")
+            for s in self._subscriptions(member):
+                try:
+                    guid = uuid.UUID(bytes_le=s.raw("msDFSR-ContentSetGuid") or b"")
+                    options = int(s.text("msDFSR-Options", "0"))
+                except ValueError:
+                    continue
+                if guid not in folders:
+                    continue
+                wanted = options & ~1 | (reference.lower() == computer)
+                if wanted != options:
+                    self.directory.replace(s.dn, "msDFSR-Options", str(wanted))
+                    self.log("%s: %s is %sprimary" % (
+                        folders[guid], reference, "" if wanted & 1 else "not "))
+
+    def _subscriptions(self, member):
+        return [s for above in self._subscribers(member)
+                for s in self.directory.search(
+                    above.dn, "one", "(objectClass=msDFSR-Subscription)",
+                    ["msDFSR-ContentSetGuid", "msDFSR-Options"])]
 
     def connect(self, group_name, hosts=()):
         """Connect members in both directions; all of them without hosts."""
@@ -403,7 +435,11 @@ def main(argv=None):
     c.add_argument("host")
     c.add_argument("--path", action="append", default=[], type=folder_path,
                    metavar="FOLDER=PATH",
-                   help="directory on a Windows member (repeatable)")
+                   help="directory, like data=D:\\Data (repeatable). On Linux, "
+                        "D:\\ stands for the base directory of dfsr-sync")
+    c = command("set-primary", "let the files of one member start the replication")
+    c.add_argument("host")
+    c.add_argument("--folder", help="default: all folders of the group")
     command("connect", "connect members in both directions").add_argument(
         "host", nargs="*", help="default: all members")
     for name, text in (("remove-member", "remove a computer from a group"),
@@ -433,6 +469,8 @@ def main(argv=None):
             admin.add_folder(args.group, args.folder)
         elif args.command == "add-member":
             admin.add_member(args.group, args.host, dict(args.path))
+        elif args.command == "set-primary":
+            admin.set_primary(args.group, args.host, args.folder)
         elif args.command == "connect":
             admin.connect(args.group, args.host)
         elif args.command == "remove-member":

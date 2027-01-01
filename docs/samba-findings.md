@@ -40,6 +40,16 @@ and also clears the condition. The same sequence against a Windows namespace
 server works. `smb3 directory leases = no` does not help. It did not occur
 during the 14 minutes without flushing. The cause is unknown.
 
+## Windows tools cannot set the path of a DFS-R member
+
+`Set-DfsrMembership -ContentPath 'D:\Data'` for a Samba server fails: "No
+administrative shared folder (D$) is available". It asks `NetrShareEnum` at level
+502 for a share `D$`. Windows lists such shares with the type 0x80000000 and the
+path `D:\`. Samba always answers type 0 for disk shares, also with `administrative
+share = yes`, and the path `C:\` followed by the Unix path. A share `C$` for `/`
+has the right path and is refused as well, so the type matters. Adding the member
+and its connections works.
+
 ## Python: authenticated generic RPC connections crash
 
 `samba.dcerpc.ClientConnection(binding, (uuid, version), lp, creds)` segfaults

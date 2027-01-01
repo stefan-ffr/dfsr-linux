@@ -7,6 +7,8 @@ ConditionPathExists=/etc/dfsr-linux/dfsr-linux.conf
 
 [Service]
 ExecStart=/usr/sbin/dfsr-sync
+# Read the configuration in AD now, not in a few minutes
+ExecReload=/bin/kill -HUP $MAINPID
 StateDirectory=dfsr-linux
 StateDirectoryMode=0700
 Restart=on-failure

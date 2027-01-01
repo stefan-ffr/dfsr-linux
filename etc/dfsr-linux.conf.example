@@ -12,6 +12,12 @@
 # Files that are received from one partner at the same time
 # transfers = 8
 
+# With this line, folders can be set up with the Windows tools or dfsr-admin
+# alone, without a section below: the path D:\Data in AD is /srv/dfsr/Data here.
+# Without a path in AD, it is /srv/dfsr/<group>/<folder>.
+# A Samba share must contain the directory; the closest one is used.
+# base directory = /srv/dfsr
+
 # One section per replicated folder. The name is free.
 [data]
 # Names of the replication group and the replicated folder in AD
