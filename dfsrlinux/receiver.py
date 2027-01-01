@@ -37,6 +37,7 @@ from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
 PREEXISTING = "preexisting"
+CLEAN_ERRORS = OSError, RecursionError  # users may have made very deep trees
 KEEP = 3600      # seconds in which nothing is deleted from FOREIGN
 GONE, PRESENT, SKIPPED = 0, 1, 2
 MAX_DEPTH = 400
@@ -545,10 +546,15 @@ class Receiver:
         finally:
             os.close(fd)
 
+    def _conflicts(self):
+        """Name and descriptor of the directory for what has to give way."""
+        # Not state.synchronized: that is also true after a local search.
+        kind = FOREIGN if self.state.vector else PREEXISTING
+        return kind, self._private_directory(kind, self._staging_fd)
+
     def _keep_copy(self, name, parent):
         """Like _keep_foreign, but the file also stays where it is."""
-        kind = FOREIGN if self.state.synchronized else PREEXISTING
-        foreign = self._private_directory(kind, self._staging_fd)
+        kind, foreign = self._conflicts()
         try:
             number = secrets.token_hex(8)
             place = self._private_directory(number, foreign)
@@ -563,8 +569,7 @@ class Receiver:
                     name, STAGING, kind, number)
 
     def _keep_foreign(self, name, parent):
-        kind = FOREIGN if self.state.synchronized else PREEXISTING
-        foreign = self._private_directory(kind, self._staging_fd)
+        kind, foreign = self._conflicts()
         try:
             # A directory of its own: a prefix could make the name too long.
             number = secrets.token_hex(8)
@@ -587,15 +592,22 @@ class Receiver:
         try:
             entries = []
             for name in os.listdir(foreign):
-                # Moving the object into its directory has set this time.
-                changed = os.stat(name, dir_fd=foreign,
-                                  follow_symlinks=False).st_mtime
-                entries.append((changed, name, _space(name, foreign)))
+                try:
+                    # Moving the object into its directory has set this time.
+                    changed = os.stat(name, dir_fd=foreign,
+                                      follow_symlinks=False).st_mtime
+                    entries.append((changed, name, _space(name, foreign)))
+                except CLEAN_ERRORS as e:
+                    log.warning("cannot measure %s/%s: %s", FOREIGN, name, e)
             total, count = sum(e[2] for e in entries), 0
             for changed, name, space in sorted(entries):
                 if total <= limit or changed > time.time() - KEEP:
                     break
-                shutil.rmtree(name, dir_fd=foreign)
+                try:
+                    shutil.rmtree(name, dir_fd=foreign)
+                except CLEAN_ERRORS as e:
+                    log.warning("cannot delete %s/%s: %s", FOREIGN, name, e)
+                    continue
                 total -= space
                 count += 1
             return count

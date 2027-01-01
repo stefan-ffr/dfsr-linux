@@ -298,7 +298,7 @@ class Service:
                 try:
                     count = self.receivers[folder.name].clean_foreign(
                         folder.conflict_size << 20)
-                except (OSError, ReceiveError) as e:
+                except ERRORS as e:
                     log.warning("%s: cannot delete old conflicts: %s",
                                 folder.name, e)
                 else:

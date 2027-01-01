@@ -133,6 +133,16 @@ class Receive(Base):
         self.assertEqual(sorted(name for _, _, files in os.walk(kept)
                                 for name in files), ["y", "z"])
 
+    def test_a_local_search_is_not_a_first_copy(self):
+        state = receiver.State(os.path.join(self.dir, "state"))
+        self.addCleanup(state.close)
+        worker = receiver.Receiver(self.root, state, self.volume.folder)
+        self.addCleanup(worker.close)
+        with mock.patch.object(receiver.State, "synchronized", True):
+            kind, fd = worker._conflicts()
+        os.close(fd)
+        self.assertEqual(kind, receiver.PREEXISTING)
+
     def test_old_conflicts_are_deleted(self):
         v = self.volume
         mine = os.path.join(self.root, "first")
@@ -161,7 +171,20 @@ class Receive(Base):
         self.addCleanup(state.close)
         worker = receiver.Receiver(self.root, state, v.folder)
         self.addCleanup(worker.close)
-        for limit, left in ((10 ** 9, "abc"), (250000, "bc"), (0, "c")):
+        # An entry that cannot be deleted does not protect the others.
+        remove = shutil.rmtree
+
+        def fail_once(name, **options):
+            if name == places["a"]:
+                raise RecursionError
+            remove(name, **options)
+        os.mkdir(os.path.join(foreign, "d"))
+        os.utime(os.path.join(foreign, "d"), (1, 1))
+        places["d"] = "d"
+        with mock.patch.object(receiver.shutil, "rmtree", fail_once):
+            worker.clean_foreign(250000)
+        self.assertEqual(set(os.listdir(foreign)), {places[n] for n in "ac"})
+        for limit, left in ((10 ** 9, "ac"), (150000, "c"), (0, "c")):
             worker.clean_foreign(limit)
             self.assertEqual(set(os.listdir(foreign)), {places[n] for n in left})
         self.assertTrue(os.path.isdir(outside))
