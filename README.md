@@ -77,9 +77,19 @@ The share must not allow clients to cache (`oplocks = no`, and globally
 clients to drop their copy. Without these lines Windows clients were seen reading
 old content for as long as the test ran.
 
-`dfsr-sync` takes the same arguments without `--watch` (`--partner` can be
-repeated) and replaces
-`dfsr-receive`; it needs `--share`, root, port 135 and a keytab with the
+`dfsr-sync` replaces `dfsr-receive`. Its folders are in a configuration file, see
+[etc/dfsr-linux.conf.example](etc/dfsr-linux.conf.example):
+
+```sh
+python3 -m dfsrlinux.sync --config /etc/dfsr-linux/dfsr-linux.conf --check
+python3 -m dfsrlinux.sync --config /etc/dfsr-linux/dfsr-linux.conf
+```
+
+`--check` changes nothing; it looks for each folder in AD and prints its partners.
+One process serves all folders, `systemd/dfsr-sync.service` runs it. For a single
+folder, the arguments of `dfsr-receive` still work, without `--watch`.
+
+It needs root, port 135 and a keytab with the
 `host/` principals of the machine account (`sync machine password to keytab` in
 `smb.conf`). It continues with an existing state file. A first run copies from a
 partner before local files are looked at; files that are already there but not on
@@ -101,22 +111,22 @@ dfsr-admin show RG
 ```
 
 Commands can be repeated; they only add what is missing. In a new group exactly
-one server starts with existing data: `dfsr-sync --primary`.
+one server starts with existing data: the one with `primary = yes`.
 
 ### SYSVOL between Samba domain controllers
 
 Samba does not replicate SYSVOL, so group policies and logon scripts only exist
-on the DC where they were created. `dfsr-sync --sysvol` keeps them the same:
+on the DC where they were created. `dfsr-sync` keeps them the same:
 
 1. Make a backup of `/var/lib/samba/sysvol` on every DC.
 2. Add `veto files = /.dfsr-staging/`, `oplocks = no` and `level2 oplocks = no`
    to `[sysvol]` and `[netlogon]` in `smb.conf` and reload Samba.
 3. Once, with the ticket of a domain administrator: `dfsr-admin init-sysvol`.
    Repeat it after joining another DC.
-4. On the DC with the correct files: `dfsr-sync --sysvol --primary`. Then start
-   `dfsr-sync --sysvol` on the others. Different files that are already there are
-   moved to `.dfsr-staging/foreign`. `--primary` is only needed the first time.
-   `systemd/dfsr-sysvol.service` runs it as a service.
+4. Write `[sysvol]` and `sysvol = yes` into the configuration file of every DC, and
+   `primary = yes` on the one with the correct files. Start that one first, then
+   the others. Different files that are already there are moved to
+   `.dfsr-staging/foreign`. `primary` only has an effect the first time.
 
 Replication follows the connections of the AD replication. The service listens
 on TCP 5722, the fixed port of Windows Server 2008: Samba's endpoint mapper owns

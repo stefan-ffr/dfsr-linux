@@ -277,6 +277,21 @@ class SambaAD(unittest.TestCase):
             writable.delete_tree(dn)
         self.assertEqual(self.count("(objectClass=*)"), before)
 
+    def test_partner_with_the_name_of_another_computer(self):
+        name = "names"
+        self.run_admin("create-group", name)
+        for host in ("fs1", "deb1"):
+            self.run_admin("add-member", name, host)
+        writable = admin.WritableDirectory(DC, self.lp, self.creds)
+        dn = adconfig.find_computer(self.directory, "fs1").dn
+        for host, expected in (("fs1.dfsrlab.test", ["fs1.dfsrlab.test"]),
+                               ("nobody.dfsrlab.test", [])):
+            writable.replace(dn, "dNSHostName", host)
+            self.assertEqual(adconfig.partner_hosts(
+                self.directory, name, "deb1"), expected)
+        writable.replace(dn, "dNSHostName", "fs1.dfsrlab.test")
+        self.run_admin("remove-group", name, "--yes")
+
     def test_kerberos_uses_the_reachable_controller(self):
         original = os.environ["KRB5_CONFIG"]
         self.addCleanup(os.environ.__setitem__, "KRB5_CONFIG", original)

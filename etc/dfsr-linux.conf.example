@@ -1,0 +1,28 @@
+# Configuration of dfsr-sync. Copy it to /etc/dfsr-linux/dfsr-linux.conf and
+# check it with: dfsr-sync --config /etc/dfsr-linux/dfsr-linux.conf --check
+# Comments need a line of their own.
+
+[global]
+# All of these are optional. Domain controllers and partners come from DNS and AD.
+# dc = dc1.example.test dc2.example.test
+# partner = fs1.example.test
+# keytab = /etc/krb5.keytab
+# Seconds between two searches for local changes
+# scan interval = 10
+# Files that are received from one partner at the same time
+# transfers = 8
+
+# One section per replicated folder. The name is free.
+[data]
+# Names of the replication group and the replicated folder in AD
+group = RG
+folder = data
+# Directory on this server, and the Samba share that serves it
+path = /srv/dfsr/data
+share = data
+# Only on the one server whose files start a new group
+# primary = yes
+
+# On a Samba domain controller, this line is enough:
+# [sysvol]
+# sysvol = yes

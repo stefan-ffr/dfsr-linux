@@ -7,6 +7,7 @@ can rename directories at any time.
 import concurrent.futures
 import ctypes
 import errno
+import functools
 import hashlib
 import os
 import stat
@@ -43,11 +44,16 @@ def _own_working_directory():
         raise OSError(ctypes.get_errno(), "unshare")
 
 
+@functools.cache
+def _acl_thread():
+    return concurrent.futures.ThreadPoolExecutor(1, "acl", _own_working_directory)
+
+
 class SambaAcls:
     """Reads and sets NT ACLs through the VFS modules of a configured share.
 
-    All calls run in one thread: Samba's functions are not made for several,
-    and reading needs a working directory of its own.
+    All calls for all shares run in one thread: Samba's functions are not made
+    for several, and reading needs a working directory of its own.
     """
 
     def __init__(self, lp, share):
@@ -59,11 +65,9 @@ class SambaAcls:
         s3param.get_context().load(lp.configfile)
         self._share = share
         self._session = system_session_unix()
-        self._thread = concurrent.futures.ThreadPoolExecutor(
-            1, "acl", _own_working_directory)
 
     def apply(self, path, descriptor, control):
-        self._thread.submit(self._apply, path, descriptor, control).result()
+        _acl_thread().submit(self._apply, path, descriptor, control).result()
 
     def _apply(self, path, descriptor, control):
         from samba.dcerpc import security
@@ -83,7 +87,7 @@ class SambaAcls:
 
     def read(self, fd):
         """Return (self-relative descriptor, control bits)."""
-        return self._thread.submit(self._read, fd).result()
+        return _acl_thread().submit(self._read, fd).result()
 
     def _read(self, fd):
         # Samba does not read through /proc/self/fd, only by name. Make sure

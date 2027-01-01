@@ -526,6 +526,40 @@ class TwoWay(unittest.TestCase):
                 self.sync(8)
 
 
+class TwoFolders(unittest.TestCase):
+    """Several folders share one connection, and it has only one answer queue."""
+
+    def test_changes_are_told_apart(self):
+        base, group, connection = tempfile.mkdtemp(), uuid4(), uuid4()
+        self.addCleanup(shutil.rmtree, base)
+        folders = [uuid4(), uuid4()]
+        members = [Member(base, "m%d" % i, folder, group)
+                   for i, folder in enumerate(folders)]
+        for member in members:
+            self.addCleanup(member.close)
+        handler = server.Handler(
+            {connection: (group, "")},
+            {m.folder: (group, m.replica) for m in members})
+        own = rpcserver.Server(frstrans.INTERFACE, handler, "127.0.0.1")
+        self.addCleanup(own.close)
+        with mock.patch.object(scanner, "SETTLE", 0), frstrans.FrsTransport(
+                dcerpc.Connection("127.0.0.1", own.port, frstrans.INTERFACE,
+                                  timeout=10)) as transport:
+            transport.establish_connection(group, connection)
+            numbers = []
+            for folder in folders:
+                transport.establish_session(connection, folder)
+                generation, _ = transport.version_vector(connection, folder)
+                numbers.append(transport.notify(connection, folder, generation))
+            for i in (1, 0):
+                members[i].write("new", b"1")
+                members[i].scanner.scan()
+                # The answer for the folder that has changed comes first.
+                _, vector = transport.version_vector(connection, folders[1 - i])
+                self.assertEqual(vector, members[1 - i].state.everything())
+                self.assertEqual(transport.next_change(connection), numbers[i])
+
+
 class TwoWayAtTheSameTime(TwoWay):
     """The same with several files that are received at the same time."""
 

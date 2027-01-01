@@ -1,9 +1,12 @@
 """DFS-R configuration objects in Active Directory ([MS-FRS2] 2.3)."""
 
+import logging
 from collections import namedtuple
 from uuid import UUID
 
 from .directory import DirectoryError, escape_filter
+
+log = logging.getLogger("dfsr-config")
 
 SYSVOL_GROUP = "Domain System Volume"  # these names are the same everywhere
 SYSVOL_FOLDER = "SYSVOL Share"
@@ -110,8 +113,20 @@ def partner_hosts(directory, group_name, own_host):
         if computer and computer.lower() != own:
             found = directory.search(computer, "base", "(objectClass=computer)",
                                      ["dNSHostName"])
-            hosts += [x.text("dNSHostName") for x in found
-                      if x.text("dNSHostName")]
+            host = found[0].text("dNSHostName") if found else None
+            if not host:
+                continue
+            # A computer can change its own dNSHostName. Everything else is
+            # looked up by this name, so it must lead back to the same account.
+            try:
+                same = _computer_dn(directory, host).lower() == computer.lower()
+            except NotConfigured:
+                same = False
+            if same:
+                hosts.append(host)
+            else:
+                log.warning("ignored member %s: its name %s does not belong to "
+                            "this computer", computer, host)
     return sorted(hosts)
 
 

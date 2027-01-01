@@ -1,0 +1,16 @@
+# DFS Replication, configured in /etc/dfsr-linux/dfsr-linux.conf
+[Unit]
+Description=DFS Replication (MS-FRS2)
+After=smbd.service samba-ad-dc.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -m dfsrlinux.sync --config /etc/dfsr-linux/dfsr-linux.conf
+WorkingDirectory=/opt/dfsr-linux
+StateDirectory=dfsr-linux
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

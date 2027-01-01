@@ -4,6 +4,7 @@ Opening a connection, asking for changes, and downloading files without RDC.
 """
 
 import collections
+import itertools
 import socket
 import struct
 from uuid import UUID
@@ -178,6 +179,8 @@ class FrsTransport:
 
     def __init__(self, conn):
         self._conn = conn
+        self._sequences = itertools.count(1)
+        self._changes = collections.deque()  # answers that came early
 
     def __enter__(self):
         return self
@@ -258,25 +261,40 @@ class FrsTransport:
             raise FrsError("version vector", status)
         return sequence, generation, vector
 
-    def version_vector(self, connection, folder, sequence=1):
+    def version_vector(self, connection, folder):
         """The partner's complete version vector: (generation, [Interval])."""
         # The server keeps the answer until AsyncPoll fetches it ([MS-FRS2]
         # 3.2.4.1.5), so no second outstanding call is needed.
+        sequence = next(self._sequences)
         self.request_version_vector(sequence, connection, folder)
-        answer, generation, vector = self.async_poll(connection)
-        if answer != sequence:
-            raise ndr.NdrError("answer to a different version vector request")
-        return generation, vector
+        while True:
+            answer, generation, vector = self.async_poll(connection)
+            if answer == sequence:
+                return generation, vector
+            self._changes.append(answer)  # another folder, see notify()
 
-    def wait_for_change(self, connection, folder, generation, sequence=2):
-        """Block until the partner's version vector is newer."""
+    def notify(self, connection, folder, generation):
+        """Ask for a message when the partner's version vector is newer.
+        Return the number that next_change() will give."""
+        sequence = next(self._sequences)
         self.request_version_vector(sequence, connection, folder,
                                     CHANGE_NOTIFY, generation)
-        self._conn.set_timeout(None)
+        return sequence
+
+    def next_change(self, connection, timeout=None):
+        """Block until one of the notify() requests is answered."""
+        if self._changes:
+            return self._changes.popleft()
+        self._conn.set_timeout(timeout)
         try:
-            self.async_poll(connection)
+            return self.async_poll(connection)[0]
         finally:
             self._conn.set_timeout()
+
+    def wait_for_change(self, connection, folder, generation):
+        """Block until the partner's version vector is newer."""
+        self.notify(connection, folder, generation)
+        self.next_change(connection)
 
     def request_updates(self, connection, folder, vector, kind=UPDATE_ALL,
                         credits=MAX_CREDITS, want_hash=True):

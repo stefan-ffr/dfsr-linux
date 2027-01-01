@@ -3,6 +3,8 @@
 Works in both directions: fetches changes from the partners and offers local
 changes to them. Runs until it is stopped, or ends with an error so that
 systemd starts it again (for example after a change of the configuration).
+
+Without options the folders come from the configuration file, see config.py.
 """
 
 import argparse
@@ -20,7 +22,7 @@ import sys
 import threading
 import time
 
-from . import adconfig, dcerpc, frstrans, rpcserver, server
+from . import adconfig, config, dcerpc, frstrans, rpcserver, server
 from .directory import (
     Directory, DirectoryError, DomainControllers, load_smb_conf,
     ticket_cache)
@@ -31,135 +33,136 @@ from .scanner import Scanner
 
 RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
+MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
 ERRORS = (DirectoryError, ReceiveError, frstrans.FrsError, RuntimeError,
           OSError, ValueError)
 
 log = logging.getLogger("dfsr-sync")
-Config = collections.namedtuple("Config", "group folder inbound partners")
+Found = collections.namedtuple("Found", "group folder inbound partners")
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-sync", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dc", action="append",
-                   help="use only this domain controller (FQDN, repeatable) "
-                        "instead of those in DNS")
-    p.add_argument("--partner", action="append",
-                   help="only this DFS-R partner (FQDN, repeatable) instead of "
-                        "all members with a connection")
-    p.add_argument("--sysvol", action="store_true",
-                   help="replicate SYSVOL on a Samba domain controller; sets "
-                        "--group, --folder, --target, --state, --share, "
-                        "--keytab and --port")
-    p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
-    p.add_argument("--group", help="replication group")
-    p.add_argument("--folder", help="replicated folder")
-    p.add_argument("--target", help="local directory")
-    p.add_argument("--state",
-                   help="state file, outside of the local directory")
-    p.add_argument("--share",
-                   help="Samba share of the directory; its settings are used "
-                        "to read and store NT ACLs")
-    p.add_argument("--primary", action="store_true",
-                   help="offer the existing files without waiting for a first "
-                        "complete copy from a partner")
-    p.add_argument("--keytab", help="default: /etc/krb5.keytab")
-    p.add_argument("--port", type=int, default=0,
-                   help="port for partners, default: any free one")
-    p.add_argument("--no-endpoint-mapper", action="store_true",
-                   help="do not listen on port 135")
-    p.add_argument("--scan-interval", type=float, default=10,
-                   help="seconds between searches for local changes")
-    p.add_argument("--timeout", type=int, default=120, help="seconds per call")
-    p.add_argument("--transfers", type=int, default=8,
-                   help="files that are received at the same time")
-    p.add_argument("--smb-conf")
+    p.add_argument("--config", default=config.PATH,
+                   help="configuration file, default: %(default)s")
+    p.add_argument("--check", action="store_true",
+                   help="only check the configuration and show what was found")
     p.add_argument("--verbose", action="store_true")
+    one = p.add_argument_group("one folder without a configuration file")
+    one.add_argument("--sysvol", action="store_true",
+                     help="replicate SYSVOL on a Samba domain controller; "
+                          "nothing else has to be given")
+    one.add_argument("--group", help="replication group")
+    one.add_argument("--folder", help="replicated folder")
+    one.add_argument("--target", help="local directory")
+    one.add_argument("--state", help="state file, outside of the local directory")
+    one.add_argument("--share",
+                     help="Samba share of the directory; its settings are used "
+                          "to read and store NT ACLs")
+    one.add_argument("--primary", action="store_true",
+                     help="offer the existing files without waiting for a first "
+                          "complete copy from a partner")
+    one.add_argument("--dc", action="append",
+                     help="use only this domain controller (FQDN, repeatable) "
+                          "instead of those in DNS")
+    one.add_argument("--partner", action="append",
+                     help="only this DFS-R partner (FQDN, repeatable) instead of "
+                          "all members with a connection")
+    one.add_argument("--host", help="this host (FQDN)")
+    one.add_argument("--keytab", help="default: /etc/krb5.keytab")
+    one.add_argument("--port", type=int, default=0,
+                     help="port for partners, default: any free one")
+    one.add_argument("--no-endpoint-mapper", action="store_true",
+                     help="do not listen on port 135")
+    one.add_argument("--scan-interval", type=float, default=10,
+                     help="seconds between searches for local changes")
+    one.add_argument("--timeout", type=int, default=120, help="seconds per call")
+    one.add_argument("--transfers", type=int, default=8,
+                     help="files that are received at the same time")
+    one.add_argument("--smb-conf")
     args = p.parse_args(argv)
     logging.basicConfig(format="%(levelname)s %(name)s: %(message)s",
                         level=logging.INFO if args.verbose else logging.WARNING)
-    if args.sysvol:
-        sysvol_defaults(args, load_smb_conf(args.smb_conf))
-    for name in ("group", "folder", "target", "state", "share"):
-        if getattr(args, name) is None:
-            p.error("--%s is missing" % name)
-    args.keytab = args.keytab or "/etc/krb5.keytab"
     try:
-        return Service(args).run()
+        service = Service(_settings(args))
+        return service.check() if args.check else service.run()
     except ERRORS as e:
         log.error("%s", e)
         return 1
 
 
-def sysvol_defaults(args, lp):
-    """Fill in what is the same on every Samba domain controller."""
-    if "sysvol" not in lp.services():
-        raise SystemExit("dfsr-sync: this host has no share named sysvol")
-    for name, value in {
-            "group": adconfig.SYSVOL_GROUP,
-            "folder": adconfig.SYSVOL_FOLDER,
-            # Like on Windows, the root is the directory of the domain.
-            "target": os.path.join(lp.get("path", "sysvol"),
-                                   lp.get("realm").lower()),
-            "state": "/var/lib/dfsr-linux/sysvol.db",
-            "share": "sysvol",
-            "keytab": lp.private_path("secrets.keytab")}.items():
-        if getattr(args, name) is None:
-            setattr(args, name, value)
-    args.port = args.port or frstrans.DC_PORT
-    args.no_endpoint_mapper = True  # Samba has one, but it refuses entries
+def _settings(args):
+    if not (args.sysvol or args.group):
+        return config.read(args.config)
+    folder = config.folder(
+        "sysvol" if args.sysvol else args.folder or "", args.sysvol, args.smb_conf,
+        group=args.group, folder=args.folder, path=args.target,
+        share=args.share, state=args.state, primary=args.primary)
+    return config.settings(
+        [folder], dc=args.dc, partner=args.partner, host=args.host,
+        smb_conf=args.smb_conf, keytab=args.keytab, port=args.port,
+        endpoint_mapper=False if args.no_endpoint_mapper else None,
+        transfers=args.transfers, scan_interval=args.scan_interval,
+        timeout=args.timeout)
 
 
 class Service:
-    def __init__(self, args):
-        self.args = args
+    def __init__(self, settings):
+        self.settings = settings
         self._end = queue.SimpleQueue()  # the first entry ends the service
         self._directory_lock = threading.Lock()
-        self._controllers = DomainControllers(args.dc) if args else None
+        self._controllers = (DomainControllers(settings.dc) if settings else None)
+        self.receivers = {}  # {folder name: Receiver}
 
     # --- Active Directory ---
 
     def _login(self):
-        dc, lp, creds = self._controllers.login(self.args.smb_conf)
+        dc, lp, creds = self._controllers.login(self.settings.smb_conf)
         return lp, ticket_cache(lp, creds), creds, dc
 
     def read_config(self):
-        """inbound: {partner: connection}, partners: see server.Handler"""
-        args = self.args
+        """{folder name: Found}"""
         with self._directory_lock:
             lp, tickets, creds, dc = self._login()
-            realm = lp.get("realm").upper()
-            inbound, partners, found = {}, {}, None
             with tickets:
                 directory = Directory(dc, lp, creds)
-                hosts = args.partner or adconfig.partner_hosts(
-                    directory, args.group, args.host)
-                for host in hosts:
-                    try:
-                        found = adconfig.read_partnership(
-                            directory, args.group, args.host, host)
-                        principal = "%s@%s" % (
-                            adconfig.account(directory, host), realm)
-                    except adconfig.NotConfigured as e:
-                        log.warning("%s is no partner: %s", host, e)
-                        continue
-                    for connection in found.inbound:
-                        if connection.enabled:
-                            inbound.setdefault(host, connection.guid)
-                    for connection in found.outbound:
-                        if connection.enabled:
-                            partners[connection.guid] = found.group_guid, principal
-            if found is None:
-                raise adconfig.NotConfigured("none of the partners is configured")
-            folders = [f.guid for f in found.folders
-                       if f.name.lower() == args.folder.lower()]
-        if not folders:
-            raise adconfig.NotConfigured("no replicated folder named %s" % args.folder)
-        if not inbound and not partners:
+                return {folder.name: self._read_folder(
+                    directory, lp.get("realm").upper(), folder)
+                    for folder in self.settings.folders}
+
+    def _read_folder(self, directory, realm, folder):
+        """inbound: {partner: connection}, partners: see server.Handler"""
+        own = self.settings.host
+        inbound, partners, found = {}, {}, None
+        hosts = self.settings.partner or adconfig.partner_hosts(
+            directory, folder.group, own)
+        for host in hosts:
+            try:
+                found = adconfig.read_partnership(directory, folder.group, own, host)
+                principal = "%s@%s" % (adconfig.account(directory, host), realm)
+            except adconfig.NotConfigured as e:
+                log.warning("%s is no partner: %s", host, e)
+                continue
+            for connection in found.inbound:
+                if connection.enabled:
+                    inbound.setdefault(host, connection.guid)
+            for connection in found.outbound:
+                if connection.enabled:
+                    partners[connection.guid] = found.group_guid, principal
+        if found is None:
             raise adconfig.NotConfigured(
-                "no enabled connection with a partner")
-        return Config(found.group_guid, folders[0], inbound, partners)
+                "[%s] group %s has no other usable member" % (folder.name, folder.group))
+        guids = [f.guid for f in found.folders
+                 if f.name.lower() == folder.folder.lower()]
+        if not guids:
+            raise adconfig.NotConfigured("[%s] no replicated folder named %s"
+                                         % (folder.name, folder.folder))
+        if not inbound and not partners:
+            raise adconfig.NotConfigured("[%s] no enabled connection with a partner"
+                                         % folder.name)
+        return Found(found.group_guid, guids[0], inbound, partners)
 
     # --- threads ---
 
@@ -174,33 +177,63 @@ class Service:
                 self._end.put(repr(e))
         threading.Thread(target=run, daemon=True).start()
 
-    def _receive(self, receiver, host, connection):
+    def _receive(self, host, group, connection, folders):
         while True:
             try:
-                self._receive_from(receiver, host, connection)
+                self._receive_from(host, group, connection, folders)
             except ERRORS as e:
                 log.warning("%s: %s", host, e)
             time.sleep(RETRY)
 
-    def _receive_from(self, receiver, host, connection):
+    def _receive_from(self, host, group, connection, folders):
+        """folders: {guid: (name, Receiver)}, all of them with one connection:
+        a second one would replace the first ([MS-FRS2] 3.2.4.1.2)."""
         with self._tickets() as ccache:
-            transport = frstrans.connect(host, ccache, timeout=self.args.timeout)
-        folder = self.config.folder
+            transport = frstrans.connect(host, ccache,
+                                         timeout=self.settings.timeout)
         with transport:
-            transport.establish_connection(self.config.group, connection)
-            transport.establish_session(connection, folder)
+            transport.establish_connection(group, connection)
+            opened = {}
+            for guid, (name, receiver) in folders.items():
+                try:
+                    transport.establish_session(connection, guid)
+                    opened[guid] = name, receiver
+                except frstrans.FrsError as e:
+                    if len(folders) == 1:
+                        raise
+                    log.warning("%s: %s: %s", host, name, e)
+            if not opened:
+                raise ReceiveError("the partner offers none of the folders")
             log.info("connected to %s", host)
+            waiting, failed = {}, None
+            for guid in opened:
+                try:
+                    waiting[self._synchronize(host, transport, connection, guid,
+                                              *opened[guid])] = guid
+                except ReceiveError as e:  # the other folders still get their turn
+                    failed = e
+            if failed:
+                raise failed
             while True:
-                with contextlib.ExitStack() as further:
-                    result, generation = receiver.synchronize(
-                        transport, connection,
-                        lambda: self._further(host, connection, further))
-                if any(result):
-                    print("%s: stored %d, removed %d, skipped %d, failed %d"
-                          % (host, *result), flush=True)
-                if result.failed:
-                    raise ReceiveError("incomplete, trying again")
-                transport.wait_for_change(connection, folder, generation)
+                guid = waiting.pop(transport.next_change(
+                    connection,
+                    None if len(opened) == len(folders) else MISSING_INTERVAL), None)
+                if guid:
+                    waiting[self._synchronize(host, transport, connection, guid,
+                                              *opened[guid])] = guid
+
+    def _synchronize(self, host, transport, connection, guid, name, receiver):
+        """Return the number of the request for the next change."""
+        with contextlib.ExitStack() as further:
+            result, generation = receiver.synchronize(
+                transport, connection,
+                lambda: self._further(host, connection, further))
+        if any(result):
+            print("%s: %s: stored %d, removed %d, skipped %d, failed %d"
+                  % (name, host, *result), flush=True)
+        if result.failed:
+            raise ReceiveError("%s is incomplete, trying again" % name)
+        return transport.notify(connection, guid, generation)
 
     @contextlib.contextmanager
     def _tickets(self):
@@ -217,9 +250,9 @@ class Service:
         downloads = []
         try:
             with self._tickets() as ccache:
-                for _ in range(self.args.transfers - 1):
+                for _ in range(self.settings.transfers - 1):
                     transport = stack.enter_context(frstrans.connect(
-                        host, ccache, timeout=self.args.timeout))
+                        host, ccache, timeout=self.settings.timeout))
                     # Establishing the connection again would replace it
                     # ([MS-FRS2] 3.2.4.1.2), together with its transfers.
                     downloads.append(
@@ -229,31 +262,33 @@ class Service:
                         host, len(downloads) + 1, e)
         return downloads
 
-    def _scan(self, receiver):
+    def _scan(self, folder, receiver):
         scanner = Scanner(receiver)
         waiting = False
         while True:
             with receiver.lock:  # the threads share one database connection
-                ready = receiver.state.synchronized or self.args.primary
+                ready = receiver.state.synchronized or folder.primary
             if ready:
                 try:
                     count = scanner.scan()
                 except ReceiveError as e:
-                    log.warning("no search for local changes: %s", e)
+                    log.warning("%s: no search for local changes: %s", folder.name, e)
                 else:
                     if count:
-                        print("local changes: %d" % count, flush=True)
+                        print("%s: local changes: %d" % (folder.name, count),
+                              flush=True)
             elif not waiting:
                 waiting = True
-                log.warning("waiting for the first complete copy from a partner")
-            time.sleep(self.args.scan_interval)
+                log.warning("%s: waiting for the first complete copy from a "
+                            "partner", folder.name)
+            time.sleep(self.settings.scan_interval)
 
     def _watch_config(self):
         confirmed = time.monotonic()
         while True:
             time.sleep(CONFIG_INTERVAL)
             try:
-                config = self.read_config()
+                found = self.read_config()
             except adconfig.NotConfigured:
                 raise
             except ERRORS as e:
@@ -263,55 +298,97 @@ class Service:
                 log.warning("cannot read the configuration: %s", e)
                 continue
             confirmed = time.monotonic()
-            if config != self.config:
+            if found != self.config:
                 raise ReceiveError("the configuration has changed")
 
     # --- service ---
 
+    def _connections(self):
+        """{(partner, group, connection): {folder: (name, Receiver)}}"""
+        found = {}
+        for name, entry in self.config.items():
+            for host, connection in entry.inbound.items():
+                found.setdefault((host, entry.group, connection), {})[
+                    entry.folder] = name, self.receivers[name]
+        return found
+
+    def check(self):
+        """Show what the configuration leads to, without changing anything."""
+        services = load_smb_conf(self.settings.smb_conf).services()
+        for folder in self.settings.folders:
+            _check_paths(folder)
+            if folder.share not in services:
+                raise ReceiveError("[%s] share %s is not in smb.conf"
+                                   % (folder.name, folder.share))
+        for name, found in self.read_config().items():
+            print("[%s] receives from: %s" % (
+                name, ", ".join(sorted(found.inbound)) or "nobody"))
+            print("[%s] sends to: %s" % (name, ", ".join(sorted(
+                {p.split("$")[0].lower() for _, p in found.partners.values()}))
+                or "nobody"))
+        return 0
+
     def run(self):
-        args = self.args
-        target = os.path.realpath(args.target)
-        if not os.path.isdir(target):
-            raise ReceiveError("%s is not a directory" % args.target)
-        if os.path.realpath(args.state).startswith(target + os.sep):
-            raise ReceiveError("the state file must be outside of the target")
-        lock = os.open(args.state + ".lock",
-                       os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ReceiveError("another instance is running") from None
+        settings = self.settings
+        locks = []
+        for folder in settings.folders:
+            _check_paths(folder)
+            lock = os.open(folder.state + ".lock",
+                           os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            locks.append(lock)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ReceiveError("[%s] another instance is running"
+                                   % folder.name) from None
 
         # Two descriptors per connection of a partner, one per open file.
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
-        self.config = config = self.read_config()
+        self.config = self.read_config()
         os.sync()  # new names of an interrupted run may not be on disk yet
-        acls = SambaAcls(load_smb_conf(args.smb_conf), args.share)
-        receiver = Receiver(target, State(args.state), config.folder, acls)
-        handler = server.Handler(
-            config.partners, {config.folder: (config.group, Replica(receiver))})
-        if config.partners:
-            own = rpcserver.Server(frstrans.INTERFACE, handler, port=args.port,
-                                   keytab=args.keytab,
+        lp = load_smb_conf(settings.smb_conf)
+        partners, offered = {}, {}
+        for folder in settings.folders:
+            found = self.config[folder.name]
+            receiver = Receiver(os.path.realpath(folder.path), State(folder.state),
+                                found.folder, SambaAcls(lp, folder.share))
+            self.receivers[folder.name] = receiver
+            partners.update(found.partners)
+            offered[found.folder] = found.group, Replica(receiver)
+        if partners:
+            handler = server.Handler(partners, offered)
+            own = rpcserver.Server(frstrans.INTERFACE, handler, port=settings.port,
+                                   keytab=settings.keytab,
                                    allowed=handler.is_partner)
             log.info("partners can connect to port %d", own.port)
-            if not args.no_endpoint_mapper:
+            if settings.endpoint_mapper:
                 rpcserver.Server(dcerpc.EPMAPPER, rpcserver.EndpointMapper(
                     {frstrans.INTERFACE: own.port}), port=135)
-        for host, connection in config.inbound.items():
-            self._start(self._receive, receiver, host, connection)
-        self._start(self._scan, receiver)
+        for (host, group, connection), folders in self._connections().items():
+            self._start(self._receive, host, group, connection, folders)
+        for folder in settings.folders:
+            self._start(self._scan, folder, self.receivers[folder.name])
         self._start(self._watch_config)
         signal.signal(signal.SIGTERM, lambda *_: self._end.put(None))
         reason = self._end.get()
         # Finish what is being written, then leave the threads behind.
-        if not receiver.lock.acquire(timeout=30):
-            log.warning("stopped in the middle of a transfer")
+        end = time.monotonic() + 30
+        for receiver in self.receivers.values():
+            if not receiver.lock.acquire(timeout=max(0, end - time.monotonic())):
+                log.warning("stopped in the middle of a transfer")
         if reason is None:
             return 0
         raise ReceiveError(reason)
+
+
+def _check_paths(folder):
+    if not os.path.isdir(folder.path):
+        raise ReceiveError("[%s] %s is not a directory" % (folder.name, folder.path))
+    if not os.path.isdir(os.path.dirname(folder.state)):
+        raise ReceiveError("[%s] %s does not exist"
+                           % (folder.name, os.path.dirname(folder.state)))
 
 
 if __name__ == "__main__":
