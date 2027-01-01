@@ -5,6 +5,9 @@ from uuid import UUID
 
 from .directory import DirectoryError, escape_filter
 
+SYSVOL_GROUP = "Domain System Volume"  # these names are the same everywhere
+SYSVOL_FOLDER = "SYSVOL Share"
+
 Folder = namedtuple("Folder", "name guid")
 Connection = namedtuple("Connection", "guid enabled dn", defaults=[None])
 Partnership = namedtuple(
@@ -43,9 +46,34 @@ def account(directory, host):
     return find_computer(directory, host).text("sAMAccountName")
 
 
-def connections(directory, receiver_dn, sender_dn):
+def is_sysvol(group):
+    return group.text("msDFSR-ReplicationGroupType") == "1"
+
+
+def _replication_connections(directory, receiver_dn, sender_dn):
+    """SYSVOL follows the topology of the AD replication: the connections are
+    those below the NTDS Settings of the domain controllers (2.3.12)."""
+    ends = []
+    for dn in (receiver_dn, sender_dn):
+        entry = directory.search(dn, "base", "(objectClass=*)",
+                                 ["serverReference"])[0]
+        ends.append(entry.text("serverReference"))
+    if not all(ends):
+        return []
+    found = []
+    for e in directory.search(ends[0], "one", "(objectClass=nTDSConnection)",
+                              ["objectGUID", "fromServer", "enabledConnection"]):
+        if e.text("fromServer", "").lower() == ends[1].lower():
+            enabled = e.text("enabledConnection", "TRUE").upper() != "FALSE"
+            found.append(Connection(guid(e), enabled, e.dn))
+    return sorted(found, key=lambda c: str(c.guid))
+
+
+def connections(directory, receiver_dn, sender_dn, sysvol=False):
     """Connection objects sit below the receiving member; fromServer names the
     sender. Sorted the way DFS-R chooses among duplicates (2.3.9)."""
+    if sysvol:
+        return _replication_connections(directory, receiver_dn, sender_dn)
     found = []
     for e in directory.search(receiver_dn, "one",
                               "(objectClass=msDFSR-Connection)",
@@ -69,6 +97,22 @@ def find_group(directory, name):
         raise NotConfigured("replication group %r: %d matches"
                             % (name, len(groups)))
     return groups[0]
+
+
+def partner_hosts(directory, group_name, own_host):
+    """The names of all other members' computers."""
+    group = find_group(directory, group_name)
+    own = _computer_dn(directory, own_host).lower()
+    hosts = []
+    for e in directory.search(group.dn, "sub", "(objectClass=msDFSR-Member)",
+                              ["msDFSR-ComputerReference"]):
+        computer = e.text("msDFSR-ComputerReference", "")
+        if computer and computer.lower() != own:
+            found = directory.search(computer, "base", "(objectClass=computer)",
+                                     ["dNSHostName"])
+            hosts += [x.text("dNSHostName") for x in found
+                      if x.text("dNSHostName")]
+    return sorted(hosts)
 
 
 def read_partnership(directory, group_name, own_host, partner_host):
@@ -98,5 +142,5 @@ def read_partnership(directory, group_name, own_host, partner_host):
         group_name=group.text("name"),
         group_guid=guid(group),
         folders=sorted(folders, key=lambda f: f.name.lower()),
-        inbound=connections(directory, own_dn, partner_dn),
-        outbound=connections(directory, partner_dn, own_dn))
+        inbound=connections(directory, own_dn, partner_dn, is_sysvol(group)),
+        outbound=connections(directory, partner_dn, own_dn, is_sysvol(group)))

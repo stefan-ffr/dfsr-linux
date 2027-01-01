@@ -17,6 +17,8 @@ from .directory import (
 
 ALWAYS = b"\xff" * 336  # replicate in every quarter of an hour of the week
 FILE_FILTER = "~*, *.bak, *.tmp"  # the default of the Windows tools
+SYSVOL_FILTER = "DO_NOT_REMOVE_NtFrs_PreInstall_Directory," \
+                "NtFrs_PreExisting___See_EventLog"
 WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^/:*?\"<>|\x00-\x1f]+\Z")
 # What Windows sets: the computer manages the settings below its own account.
 FULL = "CCDCLCSWRPWPDTLOCRSDRCWDWO"
@@ -254,6 +256,66 @@ class Admin:
                          "msDFSR-RdcEnabled": "TRUE",
                          "msDFSR-RdcMinFileSizeInKb": "64"})
 
+    def init_sysvol(self):
+        """Let all Samba domain controllers of the domain replicate SYSVOL.
+
+        Windows domain controllers create their own objects. There are no
+        connections to create: those of the AD replication are used.
+        """
+        child = self.directory.child
+        group = adconfig.find_group(self.directory, adconfig.SYSVOL_GROUP)
+        if not adconfig.is_sysvol(group):
+            raise DirectoryError("%s is an ordinary group" % group.dn)
+        self._ensure(self._content(group), "msDFSR-Content")
+        self._ensure(self._topology(group), "msDFSR-Topology")
+        self._ensure(child(self._content(group), adconfig.SYSVOL_FOLDER),
+                     "msDFSR-ContentSet", {
+                         "msDFSR-FileFilter": SYSVOL_FILTER,
+                         "msDFSR-DirectoryFilter": SYSVOL_FILTER})
+        for computer, settings in self._domain_controllers():
+            name = computer.text("name")
+            # A joined Samba server leaves the attribute empty.
+            if computer.text("operatingSystem", "").startswith("Windows"):
+                self.log("skipped %s: Windows creates its objects itself" % name)
+                continue
+            dn = child(self._topology(group), name)
+            self._ensure(dn, "msDFSR-Member", {
+                "msDFSR-ComputerReference": computer.dn,
+                "serverReference": settings})
+            local = child(computer.dn, "DFSR-LocalSettings")
+            self._ensure(local, "msDFSR-LocalSettings", {
+                "nTSecurityDescriptor": self.directory.local_settings_descriptor(
+                    computer.raw("objectSid"))})
+            subscriber = child(local, adconfig.SYSVOL_GROUP)
+            self._ensure(subscriber, "msDFSR-Subscriber", {
+                "msDFSR-MemberReference": dn,
+                "msDFSR-ReplicationGroupGuid": adconfig.guid(group).bytes_le})
+            folder = self.folders(group)[0]
+            self._ensure(child(subscriber, "SYSVOL Subscription"),
+                         "msDFSR-Subscription", {
+                "msDFSR-ContentSetGuid": adconfig.guid(folder).bytes_le,
+                "msDFSR-ReplicationGroupGuid": adconfig.guid(group).bytes_le,
+                "msDFSR-Enabled": "TRUE",
+                "msDFSR-Options": "0"})
+
+    def _domain_controllers(self):
+        """[(computer, DN of its NTDS Settings)], writable ones of this domain"""
+        found = []
+        sites = self.directory.child(
+            "CN=Configuration," + self.directory.base_dn, "Sites")
+        for settings in self.directory.search(
+                sites, "sub", "(objectClass=nTDSDSA)", ["name"]):
+            server = settings.dn.split(",", 1)[1]
+            for entry in self.directory.search(server, "base", "(objectClass=*)",
+                                               ["serverReference"]):
+                found += [(computer, settings.dn) for computer in
+                          self.directory.search(
+                              entry.text("serverReference", ""), "base",
+                              "(objectClass=computer)",
+                              ["name", "objectSid", "operatingSystem"])
+                          if entry.text("serverReference")]
+        return found
+
     def _delete(self, dn):
         self.directory.delete_tree(dn)
         self.log("deleted %s" % dn)
@@ -301,7 +363,8 @@ class Admin:
                 self.log("  member %s" % names[member.dn])
                 for sender in members:
                     for c in adconfig.connections(self.directory, member.dn,
-                                                  sender.dn):
+                                                  sender.dn,
+                                                  adconfig.is_sysvol(group)):
                         self.log("    receives from %s%s" % (
                             names[sender.dn], "" if c.enabled else "  (disabled)"))
 
@@ -317,7 +380,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="dfsr-admin", description=__doc__)
     p.add_argument("--dc", action="append",
                    help="use only this domain controller (FQDN, repeatable) "
-                        "instead of those in DNS")
+                        "instead of the PDC emulator")
     p.add_argument("--ccache", default=os.environ.get("KRB5CCNAME")
                    or "FILE:/tmp/krb5cc_%d" % os.getuid(),
                    help="Kerberos ticket of a domain administrator (kinit)")
@@ -329,6 +392,8 @@ def main(argv=None):
         c.add_argument("group", nargs="?" if name == "show" else None)
         return c
 
+    commands.add_parser("init-sysvol", help="let Samba domain controllers "
+                        "replicate SYSVOL", description=Admin.init_sysvol.__doc__)
     command("show", "list groups with folders, members and connections")
     c = command("create-group", "create a replication group")
     c.add_argument("--folder", action="append", default=[],
@@ -350,12 +415,14 @@ def main(argv=None):
                        help="confirm the removal")
     args = p.parse_args(argv)
 
-    controllers = DomainControllers(args.dc)
+    controllers = DomainControllers(args.dc, writing=True)
     try:
         dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
         admin = Admin(WritableDirectory(dc, lp, creds))
         if args.command == "show":
             admin.show(args.group)
+        elif args.command == "init-sysvol":
+            admin.init_sysvol()
         elif args.command == "create-group":
             for folder in args.folder:
                 check_name(folder)

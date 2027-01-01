@@ -45,21 +45,26 @@ def main(argv=None):
     p.add_argument("--dc", action="append",
                    help="use only this domain controller (FQDN, repeatable) "
                         "instead of those in DNS")
-    p.add_argument("--partner", required=True, action="append",
-                   help="DFS-R partner (FQDN), can be repeated")
+    p.add_argument("--partner", action="append",
+                   help="only this DFS-R partner (FQDN, repeatable) instead of "
+                        "all members with a connection")
+    p.add_argument("--sysvol", action="store_true",
+                   help="replicate SYSVOL on a Samba domain controller; sets "
+                        "--group, --folder, --target, --state, --share, "
+                        "--keytab and --port")
     p.add_argument("--host", default=socket.getfqdn(), help="this host (FQDN)")
-    p.add_argument("--group", required=True, help="replication group")
-    p.add_argument("--folder", required=True, help="replicated folder")
-    p.add_argument("--target", required=True, help="local directory")
-    p.add_argument("--state", required=True,
+    p.add_argument("--group", help="replication group")
+    p.add_argument("--folder", help="replicated folder")
+    p.add_argument("--target", help="local directory")
+    p.add_argument("--state",
                    help="state file, outside of the local directory")
-    p.add_argument("--share", required=True,
+    p.add_argument("--share",
                    help="Samba share of the directory; its settings are used "
                         "to read and store NT ACLs")
     p.add_argument("--primary", action="store_true",
                    help="offer the existing files without waiting for a first "
                         "complete copy from a partner")
-    p.add_argument("--keytab", default="/etc/krb5.keytab")
+    p.add_argument("--keytab", help="default: /etc/krb5.keytab")
     p.add_argument("--port", type=int, default=0,
                    help="port for partners, default: any free one")
     p.add_argument("--no-endpoint-mapper", action="store_true",
@@ -74,11 +79,36 @@ def main(argv=None):
     args = p.parse_args(argv)
     logging.basicConfig(format="%(levelname)s %(name)s: %(message)s",
                         level=logging.INFO if args.verbose else logging.WARNING)
+    if args.sysvol:
+        sysvol_defaults(args, load_smb_conf(args.smb_conf))
+    for name in ("group", "folder", "target", "state", "share"):
+        if getattr(args, name) is None:
+            p.error("--%s is missing" % name)
+    args.keytab = args.keytab or "/etc/krb5.keytab"
     try:
         return Service(args).run()
     except ERRORS as e:
         log.error("%s", e)
         return 1
+
+
+def sysvol_defaults(args, lp):
+    """Fill in what is the same on every Samba domain controller."""
+    if "sysvol" not in lp.services():
+        raise SystemExit("dfsr-sync: this host has no share named sysvol")
+    for name, value in {
+            "group": adconfig.SYSVOL_GROUP,
+            "folder": adconfig.SYSVOL_FOLDER,
+            # Like on Windows, the root is the directory of the domain.
+            "target": os.path.join(lp.get("path", "sysvol"),
+                                   lp.get("realm").lower()),
+            "state": "/var/lib/dfsr-linux/sysvol.db",
+            "share": "sysvol",
+            "keytab": lp.private_path("secrets.keytab")}.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    args.port = args.port or frstrans.DC_PORT
+    args.no_endpoint_mapper = True  # Samba has one, but it refuses entries
 
 
 class Service:
@@ -103,7 +133,9 @@ class Service:
             inbound, partners, found = {}, {}, None
             with tickets:
                 directory = Directory(dc, lp, creds)
-                for host in args.partner:
+                hosts = args.partner or adconfig.partner_hosts(
+                    directory, args.group, args.host)
+                for host in hosts:
                     try:
                         found = adconfig.read_partnership(
                             directory, args.group, args.host, host)
@@ -151,11 +183,8 @@ class Service:
             time.sleep(RETRY)
 
     def _receive_from(self, receiver, host, connection):
-        with self._directory_lock:
-            _, tickets, _, _ = self._login()
-            with tickets as ccache:
-                transport = frstrans.connect(host, ccache,
-                                             timeout=self.args.timeout)
+        with self._tickets() as ccache:
+            transport = frstrans.connect(host, ccache, timeout=self.args.timeout)
         folder = self.config.folder
         with transport:
             transport.establish_connection(self.config.group, connection)
@@ -173,20 +202,28 @@ class Service:
                     raise ReceiveError("incomplete, trying again")
                 transport.wait_for_change(connection, folder, generation)
 
+    @contextlib.contextmanager
+    def _tickets(self):
+        """A ticket cache. The lock is free again while it is used: a partner
+        that does not answer must not hold up the others."""
+        with contextlib.ExitStack() as stack:
+            with self._directory_lock:
+                _, tickets, _, _ = self._login()
+                ccache = stack.enter_context(tickets)
+            yield ccache
+
     def _further(self, host, connection, stack):
         """More connections to the partner, closed by stack."""
         downloads = []
         try:
-            with self._directory_lock:
-                _, tickets, _, _ = self._login()
-                with tickets as ccache:
-                    for _ in range(self.args.transfers - 1):
-                        transport = stack.enter_context(frstrans.connect(
-                            host, ccache, timeout=self.args.timeout))
-                        transport.establish_connection(self.config.group, connection)
-                        transport.establish_session(connection, self.config.folder)
-                        downloads.append(
-                            functools.partial(transport.download, connection))
+            with self._tickets() as ccache:
+                for _ in range(self.args.transfers - 1):
+                    transport = stack.enter_context(frstrans.connect(
+                        host, ccache, timeout=self.args.timeout))
+                    # Establishing the connection again would replace it
+                    # ([MS-FRS2] 3.2.4.1.2), together with its transfers.
+                    downloads.append(
+                        functools.partial(transport.download, connection))
         except ERRORS as e:
             log.warning("%s: only %d transfers at a time: %s",
                         host, len(downloads) + 1, e)

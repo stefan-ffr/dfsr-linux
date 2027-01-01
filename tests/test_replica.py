@@ -39,12 +39,9 @@ class Member:
 
     def fetch_from(self, other, before_download=None):
         def connect():
-            transport = stack.enter_context(frstrans.FrsTransport(
+            return stack.enter_context(frstrans.FrsTransport(
                 dcerpc.Connection("127.0.0.1", other.server.port,
                                   frstrans.INTERFACE, timeout=10)))
-            transport.establish_connection(other.group, other.connection)
-            transport.establish_session(other.connection, self.folder)
-            return transport
 
         def more():
             return [functools.partial(connect().download, other.connection)
@@ -52,6 +49,8 @@ class Member:
 
         with contextlib.ExitStack() as stack:
             transport = connect()
+            transport.establish_connection(other.group, other.connection)
+            transport.establish_session(other.connection, self.folder)
             if before_download:
                 download = transport.download
 

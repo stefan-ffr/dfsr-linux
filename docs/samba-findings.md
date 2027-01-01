@@ -55,6 +55,18 @@ UpdateCancel, RawGetFileData, RdcGetSignatures, RdcPushSourceNeeds and
 RdcGetFileData are marked `[todo]`. No service implements it. The AD schema
 contains all msDFSR classes, and the integration tests create them in a Samba AD.
 
+## The endpoint mapper of a DC accepts no entries
+
+Port 135 belongs to Samba, and its `ept_insert` is not implemented, so a further
+RPC service cannot announce its port. Partners of `dfsr-sync` on a DC try TCP
+5722 if the endpoint mapper does not know DFS-R. Windows would not.
+
+## `samba-tool ntacl sysvolcheck` fails after `samba-tool gpo create`
+
+Without any replication: the ACL of the new `GPT.INI` differs from the one
+expected from the AD object. `samba-tool ntacl sysvolreset` corrects it, and the
+correction is replicated.
+
 ## Reading NT ACLs from Python
 
 `smbd.set_nt_acl()` accepts `/proc/self/fd/<n>`, `smbd.get_nt_acl()` answers

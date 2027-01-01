@@ -250,6 +250,33 @@ class SambaAD(unittest.TestCase):
             self.assertIn("SYSVOL", self.run_admin(*args, code=1))
         self.assertEqual(self.count(everything), before)
 
+    def test_sysvol_group(self):
+        before = self.count("(objectClass=*)")
+        self.assertIn("SYSVOL Share", self.run_admin("init-sysvol"))
+        self.assertEqual("", self.run_admin("init-sysvol"))
+        shown = self.run_admin("show", adconfig.SYSVOL_GROUP)
+        self.assertIn("member CN=DC1,OU=Domain Controllers", shown)
+        self.assertEqual(adconfig.partner_hosts(
+            self.directory, adconfig.SYSVOL_GROUP, DC), [])
+
+        # A second controller, as far as the configuration is concerned.
+        writable = admin.WritableDirectory(DC, self.lp, self.creds)
+        members = {m.text("name"): m for m in admin.Admin(writable).members(
+            adconfig.find_group(self.directory, adconfig.SYSVOL_GROUP))}
+        own = members["DC1"].dn
+        settings = self.directory.search(own, "base", "(objectClass=*)",
+                                         ["serverReference"])[0]
+        self.assertTrue(settings.text("serverReference").startswith(
+            "CN=NTDS Settings,CN=DC1,"))
+        self.assertEqual(adconfig.connections(
+            self.directory, own, own, sysvol=True), [])
+        for dn in ("CN=SYSVOL Share," + own.split(",", 1)[1].replace(
+                       "CN=Topology", "CN=Content", 1),
+                   own, "CN=DFSR-LocalSettings,CN=DC1,OU=Domain Controllers,"
+                   + self.directory.base_dn):
+            writable.delete_tree(dn)
+        self.assertEqual(self.count("(objectClass=*)"), before)
+
     def test_kerberos_uses_the_reachable_controller(self):
         original = os.environ["KRB5_CONFIG"]
         self.addCleanup(os.environ.__setitem__, "KRB5_CONFIG", original)

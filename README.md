@@ -41,7 +41,8 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 4. Send, detect local changes, conflicts, deletions (works with two partners)
 5. Remote Differential Compression
 6. Samba AD: replication groups without Windows tools (works), namespaces without
-   Windows tools, root referrals from Samba DCs, SYSVOL replication
+   Windows tools, root referrals from Samba DCs, SYSVOL replication (works
+   between Samba DCs)
 
 ## Usage
 
@@ -102,8 +103,32 @@ dfsr-admin show RG
 Commands can be repeated; they only add what is missing. In a new group exactly
 one server starts with existing data: `dfsr-sync --primary`.
 
+### SYSVOL between Samba domain controllers
+
+Samba does not replicate SYSVOL, so group policies and logon scripts only exist
+on the DC where they were created. `dfsr-sync --sysvol` keeps them the same:
+
+1. Make a backup of `/var/lib/samba/sysvol` on every DC.
+2. Add `veto files = /.dfsr-staging/`, `oplocks = no` and `level2 oplocks = no`
+   to `[sysvol]` and `[netlogon]` in `smb.conf` and reload Samba.
+3. Once, with the ticket of a domain administrator: `dfsr-admin init-sysvol`.
+   Repeat it after joining another DC.
+4. On the DC with the correct files: `dfsr-sync --sysvol --primary`. Then start
+   `dfsr-sync --sysvol` on the others. Different files that are already there are
+   moved to `.dfsr-staging/foreign`. `--primary` is only needed the first time.
+   `systemd/dfsr-sysvol.service` runs it as a service.
+
+Replication follows the connections of the AD replication. The service listens
+on TCP 5722, the fixed port of Windows Server 2008: Samba's endpoint mapper owns
+port 135 and accepts no entries. For this reason Windows DCs in the same domain
+cannot fetch from a Samba DC yet.
+
+The permissions of SYSVOL's top directory itself are not replicated;
+`samba-tool ntacl sysvolreset` sets them.
+
 Limits of `dfsr-sync`:
 
+- While many files arrive at once, other changes from the same partner wait.
 - Local changes are found by looking through the directory every 10 seconds.
 - A change that keeps size and modification time of a file is not noticed.
 - Names that Windows does not allow, names that differ only in case, links and

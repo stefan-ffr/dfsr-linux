@@ -4,6 +4,7 @@ Opening a connection, asking for changes, and downloading files without RDC.
 """
 
 import collections
+import socket
 import struct
 from uuid import UUID
 
@@ -12,6 +13,8 @@ from . import dcerpc, ndr
 INTERFACE = (UUID("897e2e5f-93f3-4376-9c9c-fd2277495c27"), 1)
 # [MS-FRS2] 2.1, DFSR_ENDPOINT_GUID: object UUID for the endpoint mapper.
 ENDPOINT_GUID = UUID("5bc1ed07-f5f5-485f-9dfd-6fd0acf9a23c")
+# Windows Server 2008 used this fixed port on domain controllers.
+DC_PORT = 5722
 
 OP_CHECK_CONNECTIVITY = 0
 OP_ESTABLISH_CONNECTION = 1
@@ -156,7 +159,16 @@ def connect(host, ccache, principal=None, timeout=30, port=None):
     """
     security = dcerpc.KerberosSecurity.client(principal or "host/" + host, ccache)
     if port is None:
-        port = dcerpc.resolve_port(host, INTERFACE, ENDPOINT_GUID, timeout)
+        try:
+            port = dcerpc.resolve_port(host, INTERFACE, ENDPOINT_GUID, timeout)
+        except dcerpc.NotRegistered as e:
+            # Samba owns the endpoint mapper of its domain controllers and does
+            # not accept registrations.
+            port = DC_PORT
+            try:  # a firewall may drop this silently
+                socket.create_connection((host, port), 5).close()
+            except OSError:
+                raise e from None
     return FrsTransport(dcerpc.Connection(host, port, INTERFACE, security,
                                           ENDPOINT_GUID, timeout))
 

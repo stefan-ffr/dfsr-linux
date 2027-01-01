@@ -141,8 +141,12 @@ class DomainControllers:
     chosen one first.
     """
 
-    def __init__(self, fixed=None):
+    def __init__(self, fixed=None, writing=False):
+        """writing: always use the PDC emulator, as the Windows tools do. What
+        was written to another one is not there yet when a command is repeated,
+        and both would create the same object."""
         self._fixed = fixed
+        self._writing = writing
         self._known = []
         self._proven = {}  # {server: until}
         self._system = os.environ.get("KRB5_CONFIG", "/etc/krb5.conf")
@@ -151,6 +155,13 @@ class DomainControllers:
 
     def _from_dns(self, lp, realm):
         try:
+            if self._writing:
+                servers = _srv("_ldap._tcp.pdc._msdcs." + realm)
+                if not servers or not _answers(servers[0]):
+                    raise DirectoryError(
+                        "the PDC emulator of %s does not answer; name another "
+                        "domain controller with --dc if it is lost" % realm)
+                return servers[:1]
             servers = _srv("_ldap._tcp.dc._msdcs." + realm)
             if not servers:
                 raise DirectoryError("no domain controllers of %s in DNS" % realm)

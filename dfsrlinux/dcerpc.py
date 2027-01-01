@@ -407,6 +407,10 @@ def tower_port(tower):
     return None
 
 
+class NotRegistered(RpcError):
+    """The endpoint mapper answered, but does not know the interface."""
+
+
 def resolve_port(host, interface, object_uuid=None, timeout=30,
                  port=EPMAPPER_PORT):
     """ept_map: ask the endpoint mapper for the interface's TCP port."""
@@ -420,8 +424,8 @@ def resolve_port(host, interface, object_uuid=None, timeout=30,
         (status,) = struct.unpack_from("<I", data, len(data) - 4)
         (count,) = struct.unpack_from("<I", data, 20)
         if status == 0x16C9A0D6 or (status == 0 and count == 0):
-            raise RpcError("DFS-R is not registered at the endpoint mapper of "
-                           "%s (service not running?)" % host)
+            raise NotRegistered("DFS-R is not registered at the endpoint mapper of "
+                                "%s (service not running?)" % host)
         if status:
             raise RpcError("endpoint mapper: status 0x%08x" % status)
         offset = 36 + 4 * count
