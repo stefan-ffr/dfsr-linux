@@ -411,6 +411,66 @@ class TwoWay(unittest.TestCase):
         self.assertEqual((tree["text"], tree["local"], tree["one"]),
                          (b"from b", b"from b", b"a"))
 
+    def bury(self, name):
+        """b buries the object while a changes it."""
+        uid, record = self.b.state.named((self.b.folder, 1), name)[0]
+        self.b.receiver._move_away(uid, record)
+        self.b.receiver._dispose(uid, record)
+        self.b.receiver._bury(receiver.unpack(record.raw))
+        return uid
+
+    def test_lost_name_is_final_for_everybody(self):
+        for first in (True, False):  # both orders of arrival
+            self.fill()
+            uid = self.bury("text")
+            os.rename(self.a.path("text"), self.a.path("renamed"))
+            self.a.write("empty", b"edited")
+            self.a.scanner.scan()
+            if first:
+                self.b.fetch_from(self.a)
+            self.a.fetch_from(self.b)
+            tree = self.sync()
+            self.assertEqual(tree["renamed"], b"text " * 5000)
+            self.assertNotIn("text", tree)
+            self.assertEqual(tree["empty"], b"edited")
+            self.assertEqual(self.a.state.get(uid).state, receiver.GONE)
+            for name in ("renamed", "empty", "dir/large"):
+                os.remove(self.a.path(name))
+            os.rmdir(self.a.path("dir"))
+            self.sync()
+
+    def test_change_of_an_object_that_lost_its_name_is_kept(self):
+        self.fill()
+        self.bury("text")
+        self.a.write("text", b"edited")
+        self.a.scanner.scan()
+        self.b.fetch_from(self.a)
+        self.a.fetch_from(self.b)
+        self.assertNotIn("text", self.sync())
+        self.assertEqual(self.a.kept(), [b"edited"])
+
+    def test_name_is_not_given_away_before_its_owner_left_it(self):
+        self.fill()
+        os.rename(self.a.path("text"), self.a.path("backup"))
+        self.a.write("text", b"the new one")
+        os.mkdir(self.a.path("new"))
+        self.a.write("new/file", b"1")
+        examine = self.a.scanner._examine
+
+        def busy(entry, *args):
+            if entry.name == "backup":
+                raise scanner.Changed()
+            return examine(entry, *args)
+        with mock.patch.object(self.a.scanner, "_examine", busy):
+            self.assertEqual(self.a.scanner.scan(), 2)
+        self.assertEqual(self.a.scanner.unsettled, 2)
+        self.b.fetch_from(self.a)
+        self.assertEqual(self.b.tree()["text"], b"text " * 5000)
+        tree = self.sync()
+        self.assertEqual((tree["text"], tree["backup"]),
+                         (b"the new one", b"text " * 5000))
+        self.assertEqual(self.a.kept() + self.b.kept(), [])
+
     def test_random_changes_while_receiving(self):
         for seed in range(15):
             with self.subTest(seed=seed):

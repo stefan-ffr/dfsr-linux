@@ -680,6 +680,17 @@ class Receiver:
                     and unpack(record.raw).name_conflict):
                 del latest[uid]  # has lost its name for good
                 continue
+            if record and self._buried_elsewhere(record, update):
+                if (record.state == PRESENT and not self._staged(uid)
+                        and uid != self.root_uid
+                        and (record.parent, record.name)
+                        != (update.parent, clean(update.name))):
+                    # Renamed here in the meantime, so the conflict is over.
+                    # The scanner finds it as a new object.
+                    log.info("%s becomes a new object", record.name)
+                    self.state.put(update, GONE)
+                    del latest[uid]
+                continue
             if record and record.order >= order(update):
                 staged = self._staged(uid)
                 if (not record.raw and record.state == PRESENT
@@ -776,8 +787,14 @@ class Receiver:
             if self._outdated(update):
                 continue
             if self._staged(uid):
+                record = self.state.get(uid)
                 try:
-                    self._dispose(uid, self.state.get(uid))
+                    if (record and not record.directory
+                            and self._buried_elsewhere(record, update)):
+                        # The partner knows the version but not the content.
+                        self._keep_foreign(key(uid), self._staging_fd)
+                    else:
+                        self._dispose(uid, record)
                 except OSError as e:
                     log.error("failed to remove %s: %s", update.name, e)
                     failed.append(uid)
@@ -900,10 +917,22 @@ class Receiver:
         finally:
             self.lock.acquire()
 
+    @staticmethod
+    def _buried_elsewhere(record, update):
+        """Has an object that is newer here lost its name for good?
+
+        [MS-FRS2] 3.3.4.6.2: nothing present supersedes such an update.
+        """
+        return (not update.present and update.name_conflict
+                and record.raw and unpack(record.raw).present
+                and record.order >= order(update))
+
     def _outdated(self, update):
         """Has the object been changed locally during a pause?"""
         record = self.state.get(update.uid)
-        return (record is not None and split_key(record.gvsn)[0] == self.state.db
+        return (record is not None
+                and not self._buried_elsewhere(record, update)
+                and split_key(record.gvsn)[0] == self.state.db
                 and record.order > order(update)
                 and not self._staged(update.uid))
 

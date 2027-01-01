@@ -274,6 +274,8 @@ class Scanner:
             changes.append((receiver.mint(old, version, present=0,
                                           fence=max(old.fence, FENCE)),
                             GONE, None))
+        changes, postponed = self._without_held_names(changes, known, staged)
+        unsettled += postponed
         if changes:
             state.commit(changes, version)
         self.unsettled = len(unsettled)
@@ -281,6 +283,39 @@ class Scanner:
             log.info("%d objects are looked at later, for example %s",
                      len(unsettled), unsettled[0].name)
         return len(changes)
+
+    @staticmethod
+    def _without_held_names(changes, known, staged):
+        """Postpone changes that take a name before its owner has left it.
+
+        The owner can be unsettled, for example while a program replaces a
+        file. Partners would see two objects with one name and bury one.
+        Returns (remaining changes, postponed updates).
+        """
+        def place(x):
+            return x.parent, fold(x.name)
+
+        changes = {c[0].uid: c for c in changes}
+        postponed = []
+        while True:
+            places = {uid: place(r) for uid, r in known.items()
+                      if uid not in staged}
+            for uid, (update, state, _) in changes.items():
+                if state == PRESENT:
+                    places[uid] = place(update)
+                else:
+                    places.pop(uid, None)
+            held = {where: uid for uid, where in places.items()
+                    if uid not in changes}
+            new = {u.uid for u in postponed if u.uid not in known}
+            late = [update for uid, (update, state, _) in changes.items()
+                    if state == PRESENT
+                    and (place(update) in held or update.parent in new)]
+            if not late:
+                return list(changes.values()), postponed
+            for update in late:
+                del changes[update.uid]
+            postponed += late
 
     @staticmethod
     def _depth(uid, known):

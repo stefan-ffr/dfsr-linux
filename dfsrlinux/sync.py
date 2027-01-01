@@ -170,7 +170,9 @@ class Service:
         scanner = Scanner(receiver)
         waiting = False
         while True:
-            if receiver.state.synchronized or self.args.primary:
+            with receiver.lock:  # the threads share one database connection
+                ready = receiver.state.synchronized or self.args.primary
+            if ready:
                 try:
                     count = scanner.scan()
                 except ReceiveError as e:
