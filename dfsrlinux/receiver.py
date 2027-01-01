@@ -395,7 +395,8 @@ class State:
 
 
 class Receiver:
-    def __init__(self, root, state, folder, acls=None):
+    def __init__(self, root, state, folder, acls=None, root_fd=None):
+        """root_fd: root, already opened. It belongs to the caller."""
         self.root = os.path.realpath(root)
         self.state = state
         self.root_uid = (folder, 1)
@@ -408,7 +409,8 @@ class Receiver:
         state.bind(folder, self.root)
         # Users may be able to rename things in root, so both directories are
         # opened once and never looked up by path again.
-        self._root_fd = os.open(self.root, DIRECTORY_FLAGS)
+        self._root_fd = (os.open(self.root, DIRECTORY_FLAGS) if root_fd is None
+                         else os.dup(root_fd))
         if state.synchronized and not self._exists(STAGING, self._root_fd):
             # Otherwise a missing mount would look like deleted files.
             os.close(self._root_fd)

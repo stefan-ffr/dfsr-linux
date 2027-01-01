@@ -1,4 +1,7 @@
 import logging
+import os
+import shutil
+import tempfile
 import unittest
 from unittest import mock
 
@@ -53,6 +56,27 @@ class ReadConfig(unittest.TestCase):
         self.assertEqual(self.read(no, "found"), {"b": "found"})
         with self.assertRaises(adconfig.NotConfigured):
             self.read(no, no)
+
+
+class OpenBelow(unittest.TestCase):
+    def test_links_are_not_followed(self):
+        top = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, top)
+        base, outside = top + "/base", top + "/outside"
+        os.mkdir(base), os.makedirs(outside + "/sub")
+        with self.assertRaises(FileNotFoundError):
+            sync.open_below(base, base + "/a/b")
+        fd = sync.open_below(base, base + "/a/b", create=True)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(base + "/a/b")))
+        os.symlink(outside, base + "/link")
+        for path in ("/link", "/link/sub", "/link/new"):
+            with self.assertRaises(OSError):
+                sync.open_below(base, base + path, create=True)
+        self.assertEqual(os.listdir(outside), ["sub"])
+        for path in (base, outside):
+            with self.assertRaises(ReceiveError):
+                sync.open_below(base, path, create=True)
 
 
 if __name__ == "__main__":

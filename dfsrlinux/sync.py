@@ -27,7 +27,7 @@ from .directory import (
     Directory, DirectoryError, DomainControllers, load_smb_conf,
     ticket_cache)
 from .filestore import SambaAcls
-from .receiver import ReceiveError, Receiver, State
+from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
 from .scanner import Scanner
 
@@ -408,13 +408,14 @@ class Service:
     def _open(self, found):
         """The Receiver of one folder."""
         folder = found.local
-        if folder not in self.settings.folders and not os.path.exists(folder.state):
-            # New in AD. Later, a missing directory is a missing mount.
-            if not os.path.isdir(self.settings.base):
-                raise ReceiveError("%s is not a directory" % self.settings.base)
-            os.makedirs(folder.path, exist_ok=True)
-        _check_paths(folder)
         with contextlib.ExitStack() as stack:
+            root = None
+            if folder not in self.settings.folders:
+                # New in AD. Later, a missing directory is a missing mount.
+                root = open_below(self.settings.base, folder.path,
+                                  create=not os.path.exists(folder.state))
+                stack.callback(os.close, root)
+            _check_paths(folder)
             lock = os.open(folder.state + ".lock",
                            os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
             stack.callback(os.close, lock)
@@ -424,8 +425,8 @@ class Service:
                 raise ReceiveError("another instance is running") from None
             acls = SambaAcls(load_smb_conf(self.settings.smb_conf), folder.share)
             state = stack.enter_context(contextlib.closing(State(folder.state)))
-            receiver = Receiver(os.path.realpath(folder.path), state,
-                                found.folder, acls)
+            path = folder.path if root is not None else os.path.realpath(folder.path)
+            receiver = Receiver(path, state, found.folder, acls, root)
             stack.pop_all()  # open until the end of the process
         return receiver
 
@@ -494,6 +495,25 @@ class Service:
             sys.stdout.flush()
             os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
         raise ReceiveError(reason)
+
+
+def open_below(base, path, create=False):
+    """Open the directory path, which AD has chosen, without following links:
+    users may be able to put some below base."""
+    base = os.path.realpath(base)
+    fd = os.open(base, DIRECTORY_FLAGS)
+    for name in os.path.relpath(path, base).split(os.sep):
+        above = fd
+        try:
+            if name in ("", ".", ".."):
+                raise ReceiveError("%s is not below %s" % (path, base))
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o755, dir_fd=above)
+            fd = os.open(name, DIRECTORY_FLAGS, dir_fd=above)
+        finally:
+            os.close(above)
+    return fd
 
 
 def _check_paths(folder):
