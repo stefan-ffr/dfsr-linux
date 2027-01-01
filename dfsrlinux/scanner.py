@@ -256,11 +256,12 @@ class Scanner:
         now = time.monotonic()
         self._deadline = now + max(PORTION, 2 * (now - started))
         self._read, self.more = 0, False
-        # Parents first, then changes of what the partners have already, then
+        # Directories first, in the order of the list: a new one needs its uid
+        # before its entries. Then changes of what the partners have already, then
         # the newest files: a large copy must not hold up what comes after it.
-        for entry in sorted(entries, key=lambda e: (
-                not e.directory, e.uid not in known,
-                0 if e.directory else -e.info.st_ctime_ns)):
+        files = [e for e in entries if not e.directory]
+        files.sort(key=lambda e: (e.uid not in known, -e.info.st_ctime_ns))
+        for entry in [*(e for e in entries if e.directory), *files]:
             parent = entry.parent.uid if entry.parent else receiver.root_uid
             if parent is None:
                 unsettled.append(entry)

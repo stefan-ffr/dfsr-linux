@@ -527,6 +527,73 @@ class TwoWay(unittest.TestCase):
         self.assertLess(stored.index("important"), 30)
         self.sync()
 
+    def test_new_change_does_not_wait_for_many_deletions(self):
+        os.mkdir(self.a.path("dir"))
+        for i in range(60):
+            self.a.write("dir/n%02d" % i, b"x")
+        self.a.write("important", b"old")
+        self.sync()
+        shutil.rmtree(self.a.path("dir"))
+        self.a.scanner.scan()
+        steps, state, store = [], self.b.state, self.b.receiver._store
+        put_gone = state.put_gone
+
+        def gone(update):
+            steps.append("gone")
+            if len(steps) == 5:
+                self.a.write("important", b"new")
+                self.a.scanner.scan()
+            put_gone(update)
+
+        def spy(*args):
+            steps.append("stored")
+            return store(*args)
+        with mock.patch.object(state, "put_gone", gone), \
+                mock.patch.object(self.b.receiver, "_store", spy), \
+                mock.patch.object(receiver, "NEWS_INTERVAL", 0):
+            self.assertEqual(self.b.fetch_from(self.a), (1, 61, 0, 0))
+        self.assertLess(steps.index("stored"), 20)
+        self.assertEqual(self.sync(), {"important": b"new"})
+
+    def test_directory_deleted_here_wins_there(self):
+        """Its entries were skipped while it was missing."""
+        os.mkdir(self.a.path("dir"))
+        self.sync()
+        os.rmdir(self.b.path("dir"))
+        self.b.scanner.scan()
+        self.a.write("dir/file", b"x")
+        self.a.scanner.scan()
+        self.b.fetch_from(self.a)
+        self.assertEqual(self.b.tree(), {})
+        time.sleep(.01)
+        os.rename(self.a.path("dir"), self.a.path("renamed"))
+        self.assertEqual(self.sync(), {"renamed": None, "renamed/file": b"x"})
+
+    def test_directory_moved_into_a_new_one_with_its_name(self):
+        os.mkdir(self.a.path("dir"))
+        self.a.write("dir/file", b"x")
+        self.sync()
+        os.rename(self.a.path("dir"), self.a.path("other"))
+        os.mkdir(self.a.path("dir"))
+        os.rename(self.a.path("other"), self.a.path("dir/dir"))
+        self.assertEqual(self.sync(), {
+            "dir": None, "dir/dir": None, "dir/dir/file": b"x"})
+
+    def test_latest_changes_come_first(self):
+        for name in "copy1", "copy2", "latest":
+            self.a.write(name, b"x")
+            self.a.scanner.scan()
+        stored, store = [], self.b.receiver._store
+
+        def spy(downloads, update, fetched=None):
+            stored.append(update.name)
+            return store(downloads, update, fetched)
+        with mock.patch.object(self.b.receiver, "_store", spy):
+            self.b.fetch_from(self.a)
+        if receiver.MANY > 1:  # otherwise the first complete one
+            self.assertEqual(stored[0], "latest")
+        self.assertEqual(len(stored), 3)
+
     def test_other_partner_has_its_turn(self):
         for i in range(60):
             self.a.write("n%02d" % i, b"x")
@@ -673,7 +740,9 @@ class TwoWay(unittest.TestCase):
 
                 def pause(receiving):
                     member = (self.a if receiving is self.a.receiver else self.b)
-                    if chance.random() < .5:
+                    # Without a limit every change would lead to further ones.
+                    if self.changes and chance.random() < .5:
+                        self.changes -= 1
                         change(member)
                     if chance.random() < .5:
                         member.scanner.scan()
@@ -691,8 +760,10 @@ class TwoWay(unittest.TestCase):
                             for _ in range(chance.randrange(6)):
                                 change(member)
                             member.scanner.scan()
-                        self.a.fetch_from(self.b)
-                        self.b.fetch_from(self.a)
+                        for member, other in ((self.a, self.b), (self.b, self.a)):
+                            self.changes = 6
+                            member.fetch_from(other)
+                self.changes = 0
                 # One side may have moved something into a directory that the
                 # other one has deleted. That takes one more round.
                 self.sync(8, failures=3)

@@ -378,6 +378,11 @@ class State:
              key((update.gvsn_db, update.gvsn_version)), order(update),
              pack(update), fold(update.name), *_position(update)))
 
+    def put_gone(self, update):
+        """If a power failure undoes this, the scanner finds the deletion."""
+        with self._not_durable():
+            self.put(update, GONE)
+
     def put_times(self, uid, times):
         """The change that records the directory itself makes it permanent."""
         with self._not_durable():
@@ -935,9 +940,6 @@ class Receiver:
 
         self.incomplete = False
         self._offered = {}
-        self._skipped_before = {
-            uid for uid in latest if records[uid]
-            and records[uid].state == SKIPPED}
 
         self._losers = self._losing_directories(live, dead)
 
@@ -974,8 +976,9 @@ class Receiver:
                 urgent = ()
                 look = time.monotonic() + pause  # the others get some time, too
             ready = first or ready
-            # Changes of what users have here already before new objects
-            ready.sort(key=lambda x: x.uid in new)
+            # Changes of what users have here already before new objects, and
+            # the latest first: a large copy may have begun long ago.
+            ready.sort(key=lambda x: (x.uid in new, -x.clock))
             with contextlib.closing(self._ahead(ready, downloads)) as ahead:
                 for update, fetched in ahead:
                     del live[update.uid]
@@ -988,6 +991,7 @@ class Receiver:
                         log.info("%s is newer here", update.name)
                         continue
                     self._written = None
+                    hidden = self._is_hidden(update)
                     try:
                         self._require_parent(update)
                         if self._name_conflict(update):
@@ -1026,8 +1030,7 @@ class Receiver:
                         failed.append(update.uid)
                     else:
                         log.info("stored %s", update.name)
-                        if self._was_skipped(update):
-                            self.incomplete = True
+                        self.incomplete |= hidden
                         self.state.installed(update, self._look(update),
                                              durable=not recorded)
                         stored += 1
@@ -1037,7 +1040,18 @@ class Receiver:
             if self.state.version != before:
                 self.changed()
             return Result(stored, removed, skipped, len(failed))
-        for uid, update in dead.items():
+        # They are out of sight already. The losers must not wait for another run,
+        # which would not recognize them.
+        for uid in sorted(dead, key=lambda x: x not in self._losers):
+            if not self._stop:
+                self._pause()
+                if interrupt and time.monotonic() > look:
+                    self._stop = interrupt()
+                    look = time.monotonic() + pause
+            if self._stop and uid not in self._losers:
+                self.rest.append(dead[uid])
+                continue
+            update = dead[uid]
             if self._outdated(update):
                 continue
             record = self.state.get(uid)
@@ -1065,7 +1079,11 @@ class Receiver:
                     continue
                 log.info("removed %s", update.name)
                 removed += 1
-            self.state.put(update, GONE)
+            self.state.put_gone(update)
+        if self.rest:
+            if self.state.version != before:
+                self.changed()
+            return Result(stored, removed, skipped, len(failed))
         # Filling a directory changed its times.
         for uid, times in self.state.times():
             record = self.state.get(uid)
@@ -1156,6 +1174,7 @@ class Receiver:
                 name = "%s (%s)" % (first[:50], secrets.token_hex(4))
         log.warning("conflict: %s was moved into a directory below itself, "
                     "it becomes %s", update.name, name)
+        self.incomplete |= self._is_hidden(update)
         version = self.state.version + 1
         kept = self.mint(update, version, name=name, parent_db=parent[0],
                          parent_version=parent[1])
@@ -1237,8 +1256,12 @@ class Receiver:
         # Its permissions are still those of the loser.
         self.state.commit(changes, version, incomplete=winner.uid)
 
-    def _was_skipped(self, update):
-        return update.is_directory and update.uid in self._skipped_before
+    def _is_hidden(self, update):
+        """Have entries of this directory been skipped because it was missing?"""
+        if not update.is_directory:
+            return False
+        record = self.state.get(update.uid)
+        return record is not None and record.state != PRESENT
 
     def _require_parent(self, update):
         if update.uid == self.root_uid or update.parent == self.root_uid:
@@ -1345,10 +1368,12 @@ class _Run:
         if not wanted:
             return Result(0, 0, 0, 0), self._generation
         result, incomplete = self._apply(self._updates(wanted))
-        if incomplete:
-            # Children of a directory that was skipped until now are not new,
-            # so the partner has to list everything once more.
-            again, _ = self._apply(self._updates(self._vector))
+        for _ in range(10):
+            if not incomplete:
+                break
+            # Children of a directory that was skipped or deleted until now are
+            # not new, so the partner has to list everything once more.
+            again, incomplete = self._apply(self._updates(self._vector))
             result = Result(result.stored + again.stored,
                             result.removed + again.removed,
                             again.skipped, result.failed + again.failed)
