@@ -19,6 +19,7 @@ import collections
 import concurrent.futures
 import contextlib
 import errno
+import functools
 import logging
 import os
 import queue
@@ -42,6 +43,7 @@ KEEP = 3600      # seconds in which nothing is deleted from FOREIGN
 GONE, PRESENT, SKIPPED = 0, 1, 2
 MAX_DEPTH = 400
 MANY = 16        # files that are worth further connections
+NEWS_INTERVAL = 10  # seconds between looks for newer changes in a long run
 INCOMPLETE = ""  # order of an object that has to be fetched again
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -110,9 +112,12 @@ def key(uid):
     return "%s-%d" % uid
 
 
+_uuid = functools.lru_cache(1000)(UUID)  # there are few, but used very often
+
+
 def split_key(text):
     db, version = text.rsplit("-", 1)
-    return UUID(db), int(version)
+    return _uuid(db), int(version)
 
 
 def union(first, second):
@@ -133,6 +138,8 @@ def covers(vector, db, version):
 
 def clean(name):
     """Skipped names may be invalid UTF-16, which SQLite cannot store."""
+    if name.isascii():
+        return name
     return name.encode("utf-8", "replace").decode("utf-8")
 
 
@@ -326,9 +333,7 @@ class State:
         Without durable a power failure can undo it, as if the program had
         been killed just before. The next durable change makes it permanent.
         """
-        if not durable:
-            self._db.execute("PRAGMA synchronous = NORMAL")
-        try:
+        with contextlib.nullcontext() if durable else self._not_durable():
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 self.put(update, PRESENT)
@@ -337,9 +342,14 @@ class State:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+
+    @contextlib.contextmanager
+    def _not_durable(self):
+        self._db.execute("PRAGMA synchronous = NORMAL")
+        try:
+            yield
         finally:
-            if not durable:
-                self._db.execute("PRAGMA synchronous = FULL")
+            self._db.execute("PRAGMA synchronous = FULL")
 
     def commit(self, changes, version, incomplete=None):
         """Store local changes, [(Update, state, seen)], in one step."""
@@ -369,8 +379,10 @@ class State:
              pack(update), fold(update.name), *_position(update)))
 
     def put_times(self, uid, times):
-        self._db.execute("INSERT OR REPLACE INTO times VALUES (?, ?, ?)",
-                         (key(uid), *times))
+        """The change that records the directory itself makes it permanent."""
+        with self._not_durable():
+            self._db.execute("INSERT OR REPLACE INTO times VALUES (?, ?, ?)",
+                             (key(uid), *times))
 
     def times(self):
         """Directory times that still have to be set: [(uid, times)]."""
@@ -394,6 +406,29 @@ class State:
         self._db.execute("COMMIT")
 
 
+class Turns:
+    """A lock that is given in the order in which it was asked for."""
+
+    def __init__(self):
+        self._queue = collections.deque()
+        self._changed = threading.Condition()
+
+    def __enter__(self):
+        me = object()
+        with self._changed:
+            self._queue.append(me)
+            self._changed.wait_for(lambda: self._queue[0] is me)
+
+    def __exit__(self, *_):
+        with self._changed:
+            self._queue.popleft()
+            self._changed.notify_all()
+
+    @property
+    def wanted(self):
+        return len(self._queue) > 1
+
+
 class Receiver:
     def __init__(self, root, state, folder, acls=None, root_fd=None):
         """root_fd: root, already opened. It belongs to the caller."""
@@ -402,7 +437,7 @@ class Receiver:
         self.root_uid = (folder, 1)
         self.acls = acls
         self.lock = threading.RLock()  # for everything that changes something
-        self._receiving = threading.Lock()  # one partner after the other
+        self._receiving = Turns()  # one partner after the other
         self.changed = lambda: None    # called when partners have to look again
         self._partner = []             # version vector of the partner
         self._unsynced = set()         # directories with new names
@@ -634,6 +669,8 @@ class Receiver:
             downloads.put(download)
 
     def _receive(self, download, update, name, dir_fd):
+        # The partner does not know a version that _break_cycle() has made.
+        update = self._offered.get(update.uid, update)
         current, chunks = download(update)
         writer = None
         try:
@@ -663,11 +700,15 @@ class Receiver:
         """Generator: (update, None or the Future of its file in staging).
 
         Several files are received at the same time, but the caller installs
-        them one by one. Only files: directories are needed at their place.
+        them one by one, the first complete one first. Only files: directories
+        are needed at their place. Ends early after self._stop.
         """
         workers = downloads.qsize()
         if workers < 2:
-            yield from ((update, None) for update in updates)
+            for update in updates:
+                if self._stop:
+                    return
+                yield update, None
             return
 
         def start(update):
@@ -682,16 +723,28 @@ class Receiver:
                 if self._exists(key(update.uid) + ".new", self._staging_fd):
                     self._discard(key(update.uid) + ".new")  # was not needed
 
+        def first():
+            """Move the next one that is complete to the front."""
+            if all(f and not f.done() for _, f in waiting):
+                self._wait([f for _, f in waiting])
+            for item in waiting:
+                if not item[1] or item[1].done():
+                    waiting.remove(item)
+                    waiting.appendleft(item)
+                    return item
+
         pool = concurrent.futures.ThreadPoolExecutor(workers)
         waiting = collections.deque()
         try:
             for update in updates:
+                if self._stop:
+                    break
                 waiting.append(start(update))
                 if len(waiting) > 2 * workers:
-                    yield waiting[0]
+                    yield first()
                     finish(*waiting.popleft())
             while waiting:
-                yield waiting[0]
+                yield first()
                 finish(*waiting.popleft())
         finally:
             for _, future in waiting:
@@ -788,20 +841,60 @@ class Receiver:
                     os.close(fd)
             self._unsynced.remove(uid)
 
-    def apply(self, updates, download, more=None):
+    def _waits_for(self, update, live, known):
+        """The closest directory above update that is in live, or None.
+
+        known: results for directories, {} at first. They are valid until live
+        or the state changes."""
+        if update.uid == self.root_uid:
+            return None
+        way, uid = [], update.parent
+        while uid not in known:
+            way.append(uid)
+            known[uid] = None  # an end for cycles that are only in the state
+            if uid in live:
+                known[uid] = uid
+                break
+            record = self.state.get(uid)
+            if uid == self.root_uid or not record or record.state != PRESENT:
+                break
+            uid = record.parent
+        found = known[uid]
+        known.update(dict.fromkeys(way, found))
+        return found
+
+    def _with_parents(self, uids, live):
+        """uids and the directories in live they are waiting for."""
+        found, known = set(), {}
+        for uid in uids:
+            while uid in live and uid not in found:
+                found.add(uid)
+                uid = self._waits_for(live[uid], live, known)
+        return found
+
+    def apply(self, updates, download, more=None, interrupt=None, urgent=()):
         """download(update) returns (current update, compressed chunks).
 
         more() is called if there is much to do and returns further functions
         like download, which are used at the same time.
+
+        interrupt() is called from time to time. If it returns True, the run
+        ends early and self.rest is what has to be given to the next one.
+        urgent: uids that come first.
         """
+        started = time.monotonic()
+        self._stop, self.rest = False, []
         before = self.state.version
         latest = {}
         for update in updates:
             old = latest.get(update.uid)
             if old is None or order(update) > order(old):
                 latest[update.uid] = update
+        # There can be very many, so ask only once. Nothing is stored for those
+        # that stay in latest until their names are cleared.
+        records = {uid: self.state.get(uid) for uid in latest}
         for uid, update in list(latest.items()):
-            record = self.state.get(uid)
+            record = records[uid]
             if (record and record.raw and update.present
                     and unpack(record.raw).name_conflict):
                 del latest[uid]  # has lost its name for good
@@ -838,9 +931,10 @@ class Receiver:
         dead = {u: x for u, x in latest.items() if not x.present}
 
         self.incomplete = False
+        self._offered = {}
         self._skipped_before = {
-            uid for uid in latest
-            if getattr(self.state.get(uid), "state", None) == SKIPPED}
+            uid for uid in latest if records[uid]
+            and records[uid].state == SKIPPED}
 
         self._losers = self._losing_directories(live, dead)
 
@@ -848,12 +942,13 @@ class Receiver:
         for uid, update in latest.items():
             if uid in self._losers:
                 continue
-            record = self.state.get(uid)
+            record = records[uid]
             if record and record.state == PRESENT and uid != self.root_uid and (
                     uid in dead
                     or (record.parent, record.name) != (update.parent, update.name)):
                 self._move_away(uid, record)
 
+        new = {uid for uid, record in records.items() if record is None}
         downloads = queue.SimpleQueue()
         downloads.put(download)
         if more and len(live) >= MANY:
@@ -861,19 +956,31 @@ class Receiver:
                 downloads.put(function)
         stored = skipped = removed = 0
         failed = []
-        while live:  # parents before children
+        urgent = self._with_parents(urgent, live)
+        # Beginning again is not free, so do not do it too often.
+        pause = NEWS_INTERVAL and max(NEWS_INTERVAL, 5 * (time.monotonic() - started))
+        look = time.monotonic() + pause
+        while live and not self._stop:  # parents before children
+            known = {}
             ready = [x for x in live.values()
-                     if x.uid == self.root_uid or x.parent not in live]
+                     if self._waits_for(x, live, known) is None]
             if not ready:
-                failed += live
-                log.error("%d objects form a directory cycle", len(live))
-                break
+                ready = [self._break_cycle(live, dead)]
+            first = [x for x in ready if x.uid in urgent]
+            if urgent and not first:
+                urgent = ()
+                look = time.monotonic() + pause  # the others get some time, too
+            ready = first or ready
+            # Changes of what users have here already before new objects
+            ready.sort(key=lambda x: x.uid in new)
             with contextlib.closing(self._ahead(ready, downloads)) as ahead:
                 for update, fetched in ahead:
                     del live[update.uid]
-                    if fetched:
-                        self._wait(fetched)
                     self._pause()
+                    if (interrupt and not self._stop
+                            and time.monotonic() > look):
+                        self._stop = interrupt()
+                        look = time.monotonic() + pause
                     if self._outdated(update):
                         log.info("%s is newer here", update.name)
                         continue
@@ -921,6 +1028,12 @@ class Receiver:
                         self.state.installed(update, self._look(update),
                                              durable=not recorded)
                         stored += 1
+        if live and self._stop:
+            # The times of directories and what was deleted have to wait, too.
+            self.rest = [*live.values(), *dead.values()]
+            if self.state.version != before:
+                self.changed()
+            return Result(stored, removed, skipped, len(failed))
         for uid, update in dead.items():
             if self._outdated(update):
                 continue
@@ -1014,6 +1127,73 @@ class Receiver:
                 os.close(parent)
         return False
 
+    def _break_cycle(self, live, dead):
+        """Two sides have moved directories into each other. Return the update
+        to store: one of them stays where it was, as a new version."""
+        known, seen, uid = {}, [], next(iter(live))
+        while uid not in seen:
+            seen.append(uid)
+            uid = self._waits_for(live[uid], live, known)
+        cycle = [live[u] for u in seen[seen.index(uid):]]
+        for update in cycle:
+            record = self.state.get(update.uid)
+            if (record and record.state == PRESENT
+                    and self._is_safe(record.parent, live, dead)
+                    and self._is_free(record.parent, record.name, update, live)):
+                parent, name = record.parent, record.name
+                break
+        else:
+            update, parent = cycle[0], self.root_uid
+            name = first = clean(update.name)
+            try:
+                self._check_name(name)
+            except Unsupported:
+                name = first = "directory"
+            while not self._is_free(parent, name, update, live):
+                name = "%s (%s)" % (first[:50], secrets.token_hex(4))
+        log.warning("conflict: %s was moved into a directory below itself, "
+                    "it becomes %s", update.name, name)
+        version = self.state.version + 1
+        kept = self.mint(update, version, name=name, parent_db=parent[0],
+                         parent_version=parent[1])
+        self._move_away(update.uid, self.state.get(update.uid) or kept)
+        if not self._staged(update.uid):
+            # Otherwise the scanner would think that it was deleted.
+            os.mkdir(key(update.uid), 0o700, dir_fd=self._staging_fd)
+        # Its permissions may be older than this version.
+        self.state.commit([(kept, PRESENT, None)], version,
+                          incomplete=update.uid)
+        self._offered[update.uid] = update
+        live[update.uid] = kept
+        return kept
+
+    def _is_safe(self, uid, live, dead):
+        """Is this directory in its place, and does it stay there?"""
+        for _ in range(MAX_DEPTH):
+            if uid == self.root_uid:
+                return True
+            record = self.state.get(uid)
+            if (uid in live or uid in dead or not record
+                    or record.state != PRESENT or self._staged(uid)):
+                return False
+            uid = record.parent
+        return False
+
+    def _is_free(self, parent, name, update, live):
+        place = parent, fold(name)
+        if (any(uid != update.uid for uid, _ in self.state.named(parent, name))
+                or any((x.parent, fold(x.name)) == place for x in live.values()
+                       if x.uid != update.uid)):
+            return False
+        try:
+            fd = self._directory_fd(parent)
+        except (OSError, ReceiveError):
+            return False
+        try:
+            return not self._exists(name, fd)
+        finally:
+            os.close(fd)
+
     def _losing_directories(self, live, dead):
         """Directories here that have lost their name to one in live.
 
@@ -1068,16 +1248,13 @@ class Receiver:
 
     def synchronize(self, transport, connection, more=None):
         """One complete run. Return (Result, generation). more: see apply()."""
-        folder = self.root_uid[0]
-        generation, vector = transport.version_vector(connection, folder)
-        with self._receiving, self.lock:
-            return (self._synchronize(transport, connection, vector, more),
-                    generation)
+        return _Run(self, transport, connection, more).run()
 
-    def _wait(self, future):
+    def _wait(self, futures):
         self.lock.release()
         try:
-            concurrent.futures.wait([future])
+            concurrent.futures.wait(
+                futures, return_when=concurrent.futures.FIRST_COMPLETED)
         finally:
             self.lock.acquire()
 
@@ -1111,26 +1288,92 @@ class Receiver:
                 and record.order > order(update)
                 and not self._staged(update.uid))
 
-    def _synchronize(self, transport, connection, vector, more):
-        folder = self.root_uid[0]
-        self._partner = vector
-        wanted = subtract(vector, self.state.everything())
+
+class _Run:
+    """One complete run with one partner.
+
+    Changes that the partner gets in the meantime come first, and other partners
+    have their turn. A run is then continued as after an interruption.
+    """
+
+    def __init__(self, receiver, transport, connection, more):
+        self._receiver, self._transport = receiver, transport
+        self._connection, self._more = connection, more
+        self._further = None
+        self._folder = receiver.root_uid[0]
+        self._fresh = []
+
+    def _connect(self):
+        """The further connections, made once for the whole run."""
+        if self._further is None:
+            self._further = self._more()
+        return self._further
+
+    def _updates(self, vector):
+        return self._transport.updates(self._connection, self._folder, vector)
+
+    def _look(self):
+        """Call it without the lock. What is new goes to self._fresh."""
+        before = self._vector
+        self._generation, vector = self._transport.version_vector(
+            self._connection, self._folder)
+        self._vector = union(before, vector)
+        new = subtract(vector, before)
+        if new:
+            self._fresh += self._updates(new)
+
+    def _interrupt(self):
+        """Is there something more urgent than the rest of this run?"""
+        receiver = self._receiver
+        receiver.lock.release()
+        try:
+            self._look()
+        finally:
+            receiver.lock.acquire()
+        return bool(self._fresh) or receiver._receiving.wanted
+
+    def run(self):
+        receiver = self._receiver
+        self._generation, self._vector = self._transport.version_vector(
+            self._connection, self._folder)
+        with receiver._receiving, receiver.lock:
+            wanted = subtract(self._vector, receiver.state.everything())
         if not wanted:
-            return Result(0, 0, 0, 0)
-        result = self.apply(
-            transport.updates(connection, folder, wanted),
-            lambda update: transport.download(connection, update), more)
-        if self.incomplete:
+            return Result(0, 0, 0, 0), self._generation
+        result, incomplete = self._apply(self._updates(wanted))
+        if incomplete:
             # Children of a directory that was skipped until now are not new,
             # so the partner has to list everything once more.
-            again = self.apply(
-                transport.updates(connection, folder, vector),
-                lambda update: transport.download(connection, update), more)
+            again, _ = self._apply(self._updates(self._vector))
             result = Result(result.stored + again.stored,
                             result.removed + again.removed,
                             again.skipped, result.failed + again.failed)
         if not result.failed:
-            self._sync_directories()
-            self.state.vector = union(self.state.vector, vector)
-            self.changed()
-        return result
+            with receiver._receiving, receiver.lock:
+                receiver._sync_directories()
+                receiver.state.vector = union(receiver.state.vector,
+                                              self._vector)
+                receiver.changed()
+        return result, self._generation
+
+    def _apply(self, rest):
+        receiver, transport = self._receiver, self._transport
+        total, incomplete, urgent = Result(0, 0, 0, 0), False, set()
+        while True:
+            with receiver._receiving, receiver.lock:
+                receiver._partner = self._vector
+                result = receiver.apply(
+                    rest, lambda update: transport.download(self._connection,
+                                                            update),
+                    self._more and self._connect, self._interrupt, urgent)
+                incomplete |= receiver.incomplete
+                rest = receiver.rest
+            total = Result(*map(sum, zip(total, result)))
+            fresh, self._fresh = self._fresh, []
+            if not rest and not fresh:
+                return total, incomplete
+            urgent = ({u.uid for u in fresh}
+                      | urgent & {u.uid for u in rest})
+            rest += fresh
+            log.info("%d objects are left, %d new changes come first",
+                     len(rest), len(fresh))

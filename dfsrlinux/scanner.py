@@ -7,6 +7,7 @@ content of the old object.
 
 import logging
 import os
+import re
 import stat
 import time
 
@@ -17,9 +18,10 @@ from .receiver import (DIRECTORY_FLAGS, GONE, INCOMPLETE, PRESENT, STAGING,
 
 FENCE = 3                  # what Windows uses for ordinary changes
 MAX_DEPTH = 200            # one open directory per level
+PORTION = 5                # seconds of reading before the results are published
 SETTLE = 2 * 10 ** 9       # leave files alone that were written just now (ns)
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-INVALID = set('<>:"/\\|?*') | {chr(i) for i in range(32)}
+INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 log = logging.getLogger("dfsr-scan")
 
@@ -36,6 +38,10 @@ class _Entry:
         return stat.S_ISDIR(self.info.st_mode)
 
 
+class Later(Exception):
+    """Enough was read for now."""
+
+
 class Changed(Exception):
     """The file is being written at the moment."""
 
@@ -43,11 +49,11 @@ class Changed(Exception):
 def valid_name(name):
     """Can this name exist on Windows?"""
     try:
-        size = len(name.encode("utf-16-le"))
+        size = (2 * len(name) if name.isascii()
+                else len(name.encode("utf-16-le")))
     except UnicodeEncodeError:
         return False
-    return (size <= 510 and not INVALID.intersection(name)
-            and name[-1] not in " .")
+    return size <= 510 and not INVALID.search(name) and name[-1] not in " ."
 
 
 class Scanner:
@@ -55,6 +61,8 @@ class Scanner:
         self._receiver = receiver
         self._state = receiver.state
         self._warned = set()
+        self._deadline = None
+        self.more = False  # call scan() again at once
 
     def _warn(self, name, reason):
         if (name, reason) not in self._warned:
@@ -162,12 +170,12 @@ class Scanner:
 
     # --- what has changed ---
 
-    def _examine(self, entry, old, record):
+    def _examine(self, entry, record):
         """Return (fields that changed, fingerprint), ({}, None) if none did."""
         fields = {}
         info = entry.info
         parent = entry.parent.uid if entry.parent else self._receiver.root_uid
-        if old is None or (old.parent, old.name) != (parent, entry.name):
+        if record is None or (record.parent, record.name) != (parent, entry.name):
             fields = {"name": entry.name, "parent_db": parent[0],
                       "parent_version": parent[1]}
         if record and record.seen:
@@ -176,6 +184,8 @@ class Scanner:
                     (entry.directory
                      or (size, written) == (info.st_size, info.st_mtime_ns))):
                 return fields, record.seen
+        if not (record and record.seen):
+            self._check_time(entry)
         fd = self._open(entry)
         try:
             seen = fingerprint(fd)
@@ -184,6 +194,8 @@ class Scanner:
             if (not entry.directory
                     and abs(time.time_ns() - info.st_mtime_ns) < SETTLE):
                 raise Changed()
+            if record and record.seen:
+                self._check_time(entry)
             reader = ObjectReader(fd, self._receiver.acls)
             for _ in reader.chunks():
                 pass
@@ -191,6 +203,7 @@ class Scanner:
                 raise Changed()
         finally:
             os.close(fd)
+        old = unpack(record.raw) if record else None
         if (old is None or old.hash != reader.hash
                 or old.attributes != reader.attributes):
             fields.update(hash=reader.hash, attributes=reader.attributes,
@@ -199,8 +212,16 @@ class Scanner:
                 fields["created"] = reader.created
         return fields, seen
 
+    def _check_time(self, entry):
+        # At least one file each time. The entries of a directory need it.
+        if (not entry.directory and self._read
+                and time.monotonic() > self._deadline):
+            raise Later()
+        self._read += not entry.directory
+
     def scan(self):
-        """Return the number of new versions."""
+        """Return the number of new versions. If there is much to read, it is
+        done in portions, and self.more is set."""
         with self._receiver.lock:
             count = self._scan()
         if count:
@@ -213,6 +234,7 @@ class Scanner:
                                 os.fstat(receiver._root_fd)):
             raise ReceiveError("%s was replaced" % receiver.root)
         entries, blocked = [], []
+        started = time.monotonic()
         self._list(receiver._root_fd, None, os.fstat(receiver._root_fd).st_dev,
                    entries, blocked)
         known = {}
@@ -230,7 +252,15 @@ class Scanner:
             uid: record for uid, record in known.items()
             if uid not in staged and not self._below(uid, staged, known)})
         changes, unsettled = [], []
-        for entry in entries:
+        # Listing takes time as well; most of it should be used for reading.
+        now = time.monotonic()
+        self._deadline = now + max(PORTION, 2 * (now - started))
+        self._read, self.more = 0, False
+        # Parents first, then changes of what the partners have already, then
+        # the newest files: a large copy must not hold up what comes after it.
+        for entry in sorted(entries, key=lambda e: (
+                not e.directory, e.uid not in known,
+                0 if e.directory else -e.info.st_ctime_ns)):
             parent = entry.parent.uid if entry.parent else receiver.root_uid
             if parent is None:
                 unsettled.append(entry)
@@ -238,9 +268,12 @@ class Scanner:
             record = known.get(entry.uid)
             if record and record.order == INCOMPLETE:
                 continue
-            old = unpack(record.raw) if record else None
             try:
-                fields, seen = self._examine(entry, old, record)
+                fields, seen = self._examine(entry, record)
+            except Later:
+                self.more = True
+                unsettled.append(entry)
+                continue
             except (Changed, FileNotFoundError):
                 unsettled.append(entry)
                 continue
@@ -253,6 +286,7 @@ class Scanner:
                     state.see(entry.uid, seen)
                 continue
             version += 1
+            old = unpack(record.raw) if record else None
             if old is None:
                 entry.uid = state.db, version
                 old = frstrans.Update(

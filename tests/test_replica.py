@@ -2,12 +2,14 @@
 
 import contextlib
 import functools
+import itertools
 import logging
 import os
 import random
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from uuid import uuid4
@@ -152,11 +154,13 @@ class TwoWay(unittest.TestCase):
         self.b = Member(base, "b", folder, group)
         self.addCleanup(self.b.close)
 
-    def sync(self, rounds=4):
-        for _ in range(rounds):
+    def sync(self, rounds=4, failures=0):
+        """failures: rounds at the beginning that may be incomplete"""
+        for i in range(rounds):
             changes = [m.scanner.scan() for m in (self.a, self.b)]
             results = [self.a.fetch_from(self.b), self.b.fetch_from(self.a)]
-            self.assertEqual([r.failed for r in results], [0, 0])
+            if i >= failures:
+                self.assertEqual([r.failed for r in results], [0, 0])
         self.assertEqual(changes, [0, 0])
         self.assertFalse(any(any(r) for r in results), results)
         self.assertEqual(self.a.tree(), self.b.tree())
@@ -503,6 +507,114 @@ class TwoWay(unittest.TestCase):
                          (b"the new one", b"text " * 5000))
         self.assertEqual(self.a.kept() + self.b.kept(), [])
 
+    def test_new_change_does_not_wait_for_a_large_copy(self):
+        self.a.write("important", b"old")
+        self.sync()
+        for i in range(60):
+            self.a.write("copy%02d" % i, b"x")
+        self.a.scanner.scan()
+        stored, store = [], self.b.receiver._store
+
+        def spy(downloads, update, fetched=None):
+            stored.append(update.name)
+            if len(stored) == 5:
+                self.a.write("important", b"new")
+                self.a.scanner.scan()
+            return store(downloads, update, fetched)
+        with mock.patch.object(self.b.receiver, "_store", spy), \
+                mock.patch.object(receiver, "NEWS_INTERVAL", 0):
+            self.assertEqual(self.b.fetch_from(self.a), (61, 0, 0, 0))
+        self.assertLess(stored.index("important"), 30)
+        self.sync()
+
+    def test_other_partner_has_its_turn(self):
+        for i in range(60):
+            self.a.write("n%02d" % i, b"x")
+        self.a.scanner.scan()
+        stored, others, store = [], [], self.b.receiver._store
+
+        def other():
+            with self.b.receiver._receiving, self.b.receiver.lock:
+                others.append(len(stored))
+
+        def spy(*args):
+            stored.append(None)
+            if len(stored) == 5:
+                thread = threading.Thread(target=other)
+                thread.start()
+                self.addCleanup(thread.join)
+                while not self.b.receiver._receiving.wanted:
+                    time.sleep(.001)
+            return store(*args)
+        with mock.patch.object(self.b.receiver, "_store", spy), \
+                mock.patch.object(receiver, "NEWS_INTERVAL", 0):
+            self.assertEqual(self.b.fetch_from(self.a), (60, 0, 0, 0))
+        self.assertLess(others[0], 30)
+
+    def test_much_to_read_is_published_in_portions(self):
+        self.a.write("known", b"old")
+        self.a.scanner.scan()
+        os.mkdir(self.a.path("dir"))
+        for i in range(5):
+            self.a.write("dir/n%d" % i, b"x")
+        self.a.write("known", b"new one")
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = (10 ** n for n in itertools.count())
+        with mock.patch.object(scanner, "PORTION", 0), \
+                mock.patch.object(scanner, "time", clock):
+            # One file each time; what the partners have already comes first
+            self.assertEqual(self.a.scanner.scan(), 2)
+            self.assertTrue(self.a.scanner.more)
+            self.b.fetch_from(self.a)
+            self.assertEqual(self.b.tree(), {"known": b"new one", "dir": None})
+            for _ in range(4):
+                self.assertEqual(self.a.scanner.scan(), 1)
+            self.assertTrue(self.a.scanner.more)
+            self.assertEqual(self.a.scanner.scan(), 1)
+            self.assertFalse(self.a.scanner.more)
+        self.sync()
+
+    def test_directories_moved_into_each_other(self):
+        for name in "x", "y":
+            os.mkdir(self.a.path(name))
+            self.a.write(name + "/file", name.encode())
+        self.sync()
+        os.rename(self.a.path("x"), self.a.path("y/x"))
+        os.rename(self.b.path("y"), self.b.path("x/y"))
+        tree = self.sync(failures=1)
+        self.assertEqual(sorted(c for c in tree.values() if c), [b"x", b"y"])
+        self.assertEqual(self.a.kept() + self.b.kept(), [])
+
+    def test_longer_cycle(self):
+        for name in "x", "y", "z", "x/a", "y/b", "z/c":
+            os.mkdir(self.a.path(name))
+        self.sync()
+        os.rename(self.a.path("x"), self.a.path("y/b/x"))
+        os.rename(self.a.path("z"), self.a.path("y/b/x/a/z"))
+        os.rename(self.b.path("y"), self.b.path("z/c/y"))
+        tree = self.sync(failures=1)
+        self.assertEqual({os.path.basename(n) for n in tree}, set("xyzabc"))
+
+    def test_cycle_whose_old_place_is_gone(self):
+        for name in "y", "old", "old/x":
+            os.mkdir(self.a.path(name))
+        self.a.write("old/x/file", b"1")
+        self.sync()
+        os.rename(self.a.path("y"), self.a.path("old/x/y"))
+        os.rename(self.b.path("old/x"), self.b.path("y/x"))
+        os.rmdir(self.b.path("old"))
+        os.mkdir(self.b.path("x"))
+        tree = self.sync(failures=2)
+        self.assertEqual([c for c in tree.values() if c], [b"1"])
+
+    def test_swapped_order_is_no_cycle(self):
+        """x/y becomes y/x: nobody else has changed anything."""
+        os.makedirs(self.a.path("x/m/y"))
+        self.sync()
+        os.rename(self.a.path("x/m/y"), self.a.path("y"))
+        os.rename(self.a.path("x"), self.a.path("y/x"))
+        self.assertEqual(set(self.sync()), {"y", "y/x", "y/x/m"})
+
     def test_random_changes_while_receiving(self):
         for seed in range(15):
             with self.subTest(seed=seed):
@@ -529,6 +641,14 @@ class TwoWay(unittest.TestCase):
                         else:
                             os.remove(member.path(old))
 
+                def interrupt(run):
+                    # Time passes quickly in this test
+                    return asks(run) or chance.random() < .2
+
+                def any_order(run, vector):
+                    updates = list(lists(run, vector))
+                    return chance.sample(updates, len(updates))
+
                 def pause(receiving):
                     member = (self.a if receiving is self.a.receiver else self.b)
                     if chance.random() < .5:
@@ -536,7 +656,14 @@ class TwoWay(unittest.TestCase):
                     if chance.random() < .5:
                         member.scanner.scan()
 
-                with mock.patch.object(receiver.Receiver, "_pause", pause):
+                asks = receiver._Run._interrupt
+                lists = receiver._Run._updates
+                with mock.patch.object(receiver.Receiver, "_pause", pause), \
+                        mock.patch.object(receiver._Run, "_interrupt",
+                                          interrupt), \
+                        mock.patch.object(receiver._Run, "_updates",
+                                          any_order), \
+                        mock.patch.object(receiver, "NEWS_INTERVAL", 0):
                     for _ in range(12):
                         for member in (self.a, self.b):
                             for _ in range(chance.randrange(6)):
@@ -544,7 +671,9 @@ class TwoWay(unittest.TestCase):
                             member.scanner.scan()
                         self.a.fetch_from(self.b)
                         self.b.fetch_from(self.a)
-                self.sync(8)
+                # One side may have moved something into a directory that the
+                # other one has deleted. That takes one more round.
+                self.sync(8, failures=3)
 
 
 class TwoFolders(unittest.TestCase):
@@ -596,8 +725,8 @@ class TwoWayAtTheSameTime(TwoWay):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def sync(self, *args):
-        tree = super().sync(*args)
+    def sync(self, *args, **options):
+        tree = super().sync(*args, **options)
         for member in (self.a, self.b):
             self.assertEqual([n for n in os.listdir(member.path(receiver.STAGING))
                               if n.endswith(".new")], [])

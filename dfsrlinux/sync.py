@@ -317,6 +317,7 @@ class Service:
         while True:
             with receiver.lock:  # the threads share one database connection
                 ready = receiver.state.synchronized or folder.primary
+            started = time.monotonic()
             if ready:
                 try:
                     count = scanner.scan()
@@ -330,7 +331,9 @@ class Service:
                 waiting = True
                 log.warning("%s: waiting for the first complete copy from a "
                             "partner", folder.name)
-            time.sleep(self.settings.scan_interval)
+            # Nothing can be received during a search, so that gets its time, too.
+            time.sleep(max(time.monotonic() - started, 0.2 if scanner.more
+                           else self.settings.scan_interval))
 
     def _clean(self, folders):
         while True:

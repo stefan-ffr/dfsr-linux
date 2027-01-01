@@ -193,7 +193,8 @@ The permissions of SYSVOL's top directory itself are not replicated;
 
 Limits of `dfsr-sync`:
 
-- While many files arrive at once, other changes from the same partner wait.
+- While many files arrive at once, newer changes come first, but only after a
+  file that is being received at the moment.
 - Local changes are found by looking through the directory every 10 seconds.
 - A change that keeps size and modification time of a file is not noticed.
 - Names that Windows does not allow, names that differ only in case, links and

@@ -11,6 +11,7 @@ fit into a single fragment.
 
 import socket
 import struct
+import threading
 from uuid import UUID
 
 from . import spnego
@@ -263,6 +264,7 @@ class Connection:
         self._security = security
         self._object = object_uuid
         self._call_id = 1
+        self._lock = threading.Lock()  # one request at a time
         self._max_send = MAX_FRAGMENT
         try:
             self._sock = socket.create_connection((host, port), timeout)
@@ -351,6 +353,10 @@ class Connection:
                                              body, len(token)))
 
     def request(self, opnum, stub):
+        with self._lock:
+            return self._request(opnum, stub)
+
+    def _request(self, opnum, stub):
         self._call_id += 1
         flags = FIRST | LAST
         fixed = struct.pack("<IHH", len(stub), 0, opnum)
