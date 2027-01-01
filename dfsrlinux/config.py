@@ -24,13 +24,16 @@ from .directory import DirectoryError, load_smb_conf
 
 PATH = "/etc/dfsr-linux/dfsr-linux.conf"
 STATE_DIRECTORY = "/var/lib/dfsr-linux"
+CONFLICT_SIZE = 4096  # MB, the default of Windows
 
-Folder = namedtuple("Folder", "name group folder path share state primary sysvol")
+Folder = namedtuple("Folder", "name group folder path share state primary sysvol "
+                    "conflict_size")
 Settings = namedtuple("Settings", "dc partner host smb_conf keytab port "
                       "endpoint_mapper transfers scan_interval timeout folders")
 GLOBAL = ("dc", "partner", "host", "smb conf", "keytab", "port",
           "endpoint mapper", "transfers", "scan interval", "timeout")
-FOLDER = ("group", "folder", "path", "share", "state", "primary", "sysvol")
+FOLDER = ("group", "folder", "path", "share", "state", "primary", "sysvol",
+          "conflict size")
 
 
 class ConfigError(DirectoryError):
@@ -110,6 +113,8 @@ def _folder(section, smb_conf):
     values = {k: section.get(k) for k in ("group", "folder", "path", "share",
                                           "state")}
     values["primary"] = _flag(section, "primary", False)
+    values["conflict_size"] = _number(section, "conflict size", CONFLICT_SIZE,
+                                      0, 10**9)
     return folder(name, _flag(section, "sysvol", False), smb_conf, **values)
 
 
@@ -119,6 +124,8 @@ def folder(name, sysvol=False, smb_conf=None, **values):
         for key, value in _sysvol(smb_conf).items():
             if values.get(key) is None:
                 values[key] = value
+    values.setdefault("conflict_size", CONFLICT_SIZE)
+    values.setdefault("primary", False)
     if values.get("state") is None:
         values["state"] = os.path.join(STATE_DIRECTORY, name + ".db")
     missing = [k for k in ("group", "folder", "path", "share")

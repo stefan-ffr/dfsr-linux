@@ -94,7 +94,9 @@ It needs root, port 135 and a keytab with the
 `smb.conf`). It continues with an existing state file. A first run copies from a
 partner before local files are looked at; files that are already there but not on
 the partner are then sent, others with the same name are moved to
-`.dfsr-staging/foreign`. The same happens to the losing side of a conflict.
+`.dfsr-staging/preexisting`, which is never emptied. The losing side of a later
+conflict is kept in `.dfsr-staging/foreign` until that needs more than 4 GB
+(`conflict size`); then the oldest are deleted.
 
 The domain controllers come from DNS, those of the own site first, and the first
 one that answers is used. `--dc` (repeatable) replaces the list.
@@ -126,7 +128,7 @@ on the DC where they were created. `dfsr-sync` keeps them the same:
 4. Write `[sysvol]` and `sysvol = yes` into the configuration file of every DC, and
    `primary = yes` on the one with the correct files. Start that one first, then
    the others. Different files that are already there are moved to
-   `.dfsr-staging/foreign`. `primary` only has an effect the first time.
+   `.dfsr-staging/preexisting`. `primary` only has an effect the first time.
 
 Replication follows the connections of the AD replication. The service listens
 on TCP 5722, the fixed port of Windows Server 2008: Samba's endpoint mapper owns
@@ -146,7 +148,6 @@ Limits of `dfsr-sync`:
   the partners.
 - Files created directly on Linux have Unix owners that Windows cannot resolve.
   Files created through Samba are not affected.
-- `.dfsr-staging/foreign` is never emptied.
 - Tested with little data and for hours, not weeks. Do not use it for data you need.
 
 Limits of `dfsr-receive`:

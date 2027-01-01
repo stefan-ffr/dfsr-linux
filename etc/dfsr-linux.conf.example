@@ -22,6 +22,9 @@ path = /srv/dfsr/data
 share = data
 # Only on the one server whose files start a new group
 # primary = yes
+# Space in MB for the losing versions of conflicts in .dfsr-staging/foreign;
+# the oldest are deleted first, but none in its first hour
+# conflict size = 4096
 
 # On a Samba domain controller, this line is enough:
 # [sysvol]

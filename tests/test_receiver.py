@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 from uuid import uuid4
@@ -131,6 +132,43 @@ class Receive(Base):
         kept = os.path.join(self.root, receiver.STAGING, receiver.FOREIGN)
         self.assertEqual(sorted(name for _, _, files in os.walk(kept)
                                 for name in files), ["y", "z"])
+
+    def test_old_conflicts_are_deleted(self):
+        v = self.volume
+        mine = os.path.join(self.root, "first")
+        with open(mine, "wb") as f:
+            f.write(b"m" * 100000)
+        v.add("first", b"theirs")
+        self.sync()
+        staging = os.path.join(self.root, receiver.STAGING)
+        for name in ("a", "b", "c"):
+            with open(os.path.join(self.root, name), "wb") as f:
+                f.write(b"m" * 100000)
+            v.add(name, b"theirs")
+            self.sync()
+        foreign = os.path.join(staging, receiver.FOREIGN)
+        ages = {"a": 9000, "b": 8000, "c": 10}
+        places = {os.listdir(os.path.join(foreign, n))[0]: n
+                  for n in os.listdir(foreign)}
+        self.assertEqual(set(places), set(ages))
+        outside = os.path.join(self.dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(foreign, places["b"], "link"))
+        for name, age in ages.items():
+            then = time.time() - age
+            os.utime(os.path.join(foreign, places[name]), (then, then))
+        state = receiver.State(os.path.join(self.dir, "state"))
+        self.addCleanup(state.close)
+        worker = receiver.Receiver(self.root, state, v.folder)
+        self.addCleanup(worker.close)
+        for limit, left in ((10 ** 9, "abc"), (250000, "bc"), (0, "c")):
+            worker.clean_foreign(limit)
+            self.assertEqual(set(os.listdir(foreign)), {places[n] for n in left})
+        self.assertTrue(os.path.isdir(outside))
+        # What was there before the first copy is never deleted.
+        kept = os.path.join(staging, receiver.PREEXISTING)
+        self.assertEqual([f for _, _, files in os.walk(kept) for f in files],
+                         ["first"])
 
     def test_foreign_file_with_the_longest_name(self):
         name = "n" * 255

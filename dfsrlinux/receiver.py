@@ -3,7 +3,9 @@
 Local changes are only noticed if scanner.py runs as well; otherwise they are
 overwritten. Files that are not known are never deleted. If one is in the way,
 or if a local change loses against the partner's, it is kept in
-<root>/.dfsr-staging/foreign.
+<root>/.dfsr-staging/foreign, where the oldest are deleted when they need too
+much space. What was there before the first complete copy from a partner is kept
+in .dfsr-staging/preexisting instead and never deleted.
 
 Crash safety: an object that has to move or disappear is first renamed to
 <staging>/<uid>. If such an entry exists, it is the object, whatever the
@@ -21,6 +23,7 @@ import logging
 import os
 import queue
 import secrets
+import shutil
 import sqlite3
 import stat
 import threading
@@ -33,6 +36,8 @@ from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
 
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
+PREEXISTING = "preexisting"
+KEEP = 3600      # seconds in which nothing is deleted from FOREIGN
 GONE, PRESENT, SKIPPED = 0, 1, 2
 MAX_DEPTH = 400
 MANY = 16        # files that are worth further connections
@@ -62,6 +67,16 @@ class Vanished(ReceiveError):
 
 class TooDeep(ReceiveError, Unsupported):
     pass
+
+
+def _space(name, parent):
+    """Bytes on disk of a directory with everything below."""
+    total = 0
+    for _, _, files, fd in os.fwalk(name, dir_fd=parent):
+        total += os.fstat(fd).st_blocks * 512
+        for file in files:
+            total += os.stat(file, dir_fd=fd, follow_symlinks=False).st_blocks * 512
+    return total
 
 
 def subtract(vector, known):
@@ -532,7 +547,8 @@ class Receiver:
 
     def _keep_copy(self, name, parent):
         """Like _keep_foreign, but the file also stays where it is."""
-        foreign = self._private_directory(FOREIGN, self._staging_fd)
+        kind = FOREIGN if self.state.synchronized else PREEXISTING
+        foreign = self._private_directory(kind, self._staging_fd)
         try:
             number = secrets.token_hex(8)
             place = self._private_directory(number, foreign)
@@ -544,10 +560,11 @@ class Receiver:
         finally:
             os.close(foreign)
         log.warning("conflict: %s was replaced, the local version is in %s/%s/%s",
-                    name, STAGING, FOREIGN, number)
+                    name, STAGING, kind, number)
 
     def _keep_foreign(self, name, parent):
-        foreign = self._private_directory(FOREIGN, self._staging_fd)
+        kind = FOREIGN if self.state.synchronized else PREEXISTING
+        foreign = self._private_directory(kind, self._staging_fd)
         try:
             # A directory of its own: a prefix could make the name too long.
             number = secrets.token_hex(8)
@@ -559,7 +576,31 @@ class Receiver:
         finally:
             os.close(foreign)
         log.warning("%s was not ours, moved to %s/%s/%s", name, STAGING,
-                    FOREIGN, number)
+                    kind, number)
+
+    def clean_foreign(self, limit):
+        """Delete the oldest entries until the others need at most limit bytes.
+        Return how many. Needs no lock: new entries are never touched."""
+        if not self._exists(FOREIGN, self._staging_fd):
+            return 0
+        foreign = self._private_directory(FOREIGN, self._staging_fd)
+        try:
+            entries = []
+            for name in os.listdir(foreign):
+                # Moving the object into its directory has set this time.
+                changed = os.stat(name, dir_fd=foreign,
+                                  follow_symlinks=False).st_mtime
+                entries.append((changed, name, _space(name, foreign)))
+            total, count = sum(e[2] for e in entries), 0
+            for changed, name, space in sorted(entries):
+                if total <= limit or changed > time.time() - KEEP:
+                    break
+                shutil.rmtree(name, dir_fd=foreign)
+                total -= space
+                count += 1
+            return count
+        finally:
+            os.close(foreign)
 
     def _check_name(self, name):
         if name in ("", ".", "..", STAGING) or "/" in name or "\0" in name:

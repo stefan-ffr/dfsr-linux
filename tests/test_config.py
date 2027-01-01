@@ -18,7 +18,7 @@ class Config(unittest.TestCase):
         found = config.parse(GOOD)
         self.assertEqual(found.folders, [config.Folder(
             "data", "RG", "data", "/srv/data", "data",
-            "/var/lib/dfsr-linux/data.db", False, False)])
+            "/var/lib/dfsr-linux/data.db", False, False, 4096)])
         self.assertEqual((found.transfers, found.port, found.endpoint_mapper,
                           found.dc, found.keytab),
                          (8, 0, True, None, "/etc/krb5.keytab"))

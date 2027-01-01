@@ -12,8 +12,8 @@ import unittest
 from unittest import mock
 from uuid import uuid4
 
-from dfsrlinux import (dcerpc, frstrans, receiver, replica, rpcserver, scanner,
-                       server)
+from dfsrlinux import (dcerpc, frstrans, ndr, receiver, replica, rpcserver,
+                       scanner, server)
 
 
 class Member:
@@ -558,6 +558,12 @@ class TwoFolders(unittest.TestCase):
                 _, vector = transport.version_vector(connection, folders[1 - i])
                 self.assertEqual(vector, members[1 - i].state.everything())
                 self.assertEqual(transport.next_change(connection), numbers[i])
+            with mock.patch.object(transport, "async_poll",
+                                   return_value=(numbers[0], 1, [])):
+                with self.assertRaises(ndr.NdrError):  # answered twice
+                    transport.next_change(connection)
+                with self.assertRaises(ndr.NdrError):
+                    transport.version_vector(connection, folders[0])
 
 
 class TwoWayAtTheSameTime(TwoWay):

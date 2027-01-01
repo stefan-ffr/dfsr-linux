@@ -180,6 +180,7 @@ class FrsTransport:
     def __init__(self, conn):
         self._conn = conn
         self._sequences = itertools.count(1)
+        self._waiting = set()                # numbers of unanswered notify()
         self._changes = collections.deque()  # answers that came early
 
     def __enter__(self):
@@ -271,7 +272,7 @@ class FrsTransport:
             answer, generation, vector = self.async_poll(connection)
             if answer == sequence:
                 return generation, vector
-            self._changes.append(answer)  # another folder, see notify()
+            self._changes.append(self._answered(answer))  # another folder
 
     def notify(self, connection, folder, generation):
         """Ask for a message when the partner's version vector is newer.
@@ -279,6 +280,14 @@ class FrsTransport:
         sequence = next(self._sequences)
         self.request_version_vector(sequence, connection, folder,
                                     CHANGE_NOTIFY, generation)
+        self._waiting.add(sequence)
+        return sequence
+
+    def _answered(self, sequence):
+        """Every request has one answer; this also bounds _changes."""
+        if sequence not in self._waiting:
+            raise ndr.NdrError("answer to a request that is not waiting")
+        self._waiting.remove(sequence)
         return sequence
 
     def next_change(self, connection, timeout=None):
@@ -287,7 +296,7 @@ class FrsTransport:
             return self._changes.popleft()
         self._conn.set_timeout(timeout)
         try:
-            return self.async_poll(connection)[0]
+            return self._answered(self.async_poll(connection)[0])
         finally:
             self._conn.set_timeout()
 

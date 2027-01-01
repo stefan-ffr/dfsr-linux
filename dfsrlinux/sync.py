@@ -33,6 +33,7 @@ from .scanner import Scanner
 
 RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
+CLEAN_INTERVAL = 600  # seconds between two looks at old conflicts
 MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
 ERRORS = (DirectoryError, ReceiveError, frstrans.FrsError, RuntimeError,
@@ -123,14 +124,22 @@ class Service:
         return lp, ticket_cache(lp, creds), creds, dc
 
     def read_config(self):
-        """{folder name: Found}"""
+        """{folder name: Found}, without folders that AD does not offer us."""
         with self._directory_lock:
             lp, tickets, creds, dc = self._login()
             with tickets:
                 directory = Directory(dc, lp, creds)
-                return {folder.name: self._read_folder(
-                    directory, lp.get("realm").upper(), folder)
-                    for folder in self.settings.folders}
+                found = {}
+                for folder in self.settings.folders:
+                    try:
+                        found[folder.name] = self._read_folder(
+                            directory, lp.get("realm").upper(), folder)
+                    except adconfig.NotConfigured as e:
+                        problem = e
+                        log.warning("not replicated: %s", e)
+                if not found:
+                    raise problem
+                return found
 
     def _read_folder(self, directory, realm, folder):
         """inbound: {partner: connection}, partners: see server.Handler"""
@@ -283,6 +292,21 @@ class Service:
                             "partner", folder.name)
             time.sleep(self.settings.scan_interval)
 
+    def _clean(self, folders):
+        while True:
+            for folder in folders:
+                try:
+                    count = self.receivers[folder.name].clean_foreign(
+                        folder.conflict_size << 20)
+                except (OSError, ReceiveError) as e:
+                    log.warning("%s: cannot delete old conflicts: %s",
+                                folder.name, e)
+                else:
+                    if count:
+                        print("%s: old conflicts deleted: %d"
+                              % (folder.name, count), flush=True)
+            time.sleep(CLEAN_INTERVAL)
+
     def _watch_config(self):
         confirmed = time.monotonic()
         while True:
@@ -320,13 +344,14 @@ class Service:
             if folder.share not in services:
                 raise ReceiveError("[%s] share %s is not in smb.conf"
                                    % (folder.name, folder.share))
-        for name, found in self.read_config().items():
+        config = self.read_config()
+        for name, found in config.items():
             print("[%s] receives from: %s" % (
                 name, ", ".join(sorted(found.inbound)) or "nobody"))
             print("[%s] sends to: %s" % (name, ", ".join(sorted(
                 {p.split("$")[0].lower() for _, p in found.partners.values()}))
                 or "nobody"))
-        return 0
+        return 0 if len(config) == len(self.settings.folders) else 1
 
     def run(self):
         settings = self.settings
@@ -347,10 +372,11 @@ class Service:
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
         self.config = self.read_config()
+        folders = [f for f in settings.folders if f.name in self.config]
         os.sync()  # new names of an interrupted run may not be on disk yet
         lp = load_smb_conf(settings.smb_conf)
         partners, offered = {}, {}
-        for folder in settings.folders:
+        for folder in folders:
             found = self.config[folder.name]
             receiver = Receiver(os.path.realpath(folder.path), State(folder.state),
                                 found.folder, SambaAcls(lp, folder.share))
@@ -366,11 +392,12 @@ class Service:
             if settings.endpoint_mapper:
                 rpcserver.Server(dcerpc.EPMAPPER, rpcserver.EndpointMapper(
                     {frstrans.INTERFACE: own.port}), port=135)
-        for (host, group, connection), folders in self._connections().items():
-            self._start(self._receive, host, group, connection, folders)
-        for folder in settings.folders:
+        for (host, group, connection), shared in self._connections().items():
+            self._start(self._receive, host, group, connection, shared)
+        for folder in folders:
             self._start(self._scan, folder, self.receivers[folder.name])
         self._start(self._watch_config)
+        self._start(self._clean, folders)
         signal.signal(signal.SIGTERM, lambda *_: self._end.put(None))
         reason = self._end.get()
         # Finish what is being written, then leave the threads behind.
