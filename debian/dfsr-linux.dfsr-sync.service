@@ -1,0 +1,24 @@
+[Unit]
+Description=DFS Replication (MS-FRS2)
+Documentation=https://github.com/stefan-ffr/dfsr-linux
+Wants=network-online.target
+After=network-online.target smbd.service samba-ad-dc.service winbind.service
+ConditionPathExists=/etc/dfsr-linux/dfsr-linux.conf
+
+[Service]
+ExecStart=/usr/sbin/dfsr-sync
+StateDirectory=dfsr-linux
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+# root is needed for the machine account, for port 135 and to set owners and ACLs
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+[Install]
+WantedBy=multi-user.target

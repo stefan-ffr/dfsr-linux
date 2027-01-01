@@ -1,0 +1,24 @@
+[Unit]
+Description=Publish domain-based DFS namespaces in Samba
+Documentation=https://github.com/stefan-ffr/dfsr-linux
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/default/dfsnd
+
+[Service]
+# In this file: DFSND_ARGS="--map public=/srv/dfsroots/public"
+EnvironmentFile=/etc/default/dfsnd
+ExecStart=/usr/sbin/dfsnd $DFSND_ARGS
+StateDirectory=dfsnd
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=10
+# root is needed to read the machine account from Samba's secrets
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=-/srv/dfsroots /var/lib/samba /run/samba
+
+[Install]
+WantedBy=multi-user.target

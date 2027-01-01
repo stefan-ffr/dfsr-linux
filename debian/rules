@@ -1,0 +1,37 @@
+#!/usr/bin/make -f
+include /usr/share/dpkg/pkg-info.mk
+
+ROOT = debian/dfsr-linux
+LIBRARY = $(ROOT)/usr/share/dfsr-linux
+
+%:
+	dh $@ --with python3 --buildsystem=none
+
+override_dh_auto_build:
+	# The same version in Python (0.1.0b1) and in Debian (0.1.0~b1)
+	test "$$(python3 -B -c 'import dfsrlinux; print(dfsrlinux.__version__)')" \
+		= "$$(echo '$(DEB_VERSION_UPSTREAM)' | tr -d '~')"
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	python3 -B -m unittest discover -t . -s tests
+endif
+
+override_dh_auto_install:
+	install -d $(LIBRARY)/dfsrlinux $(ROOT)/usr/sbin
+	install -m 644 dfsrlinux/*.py $(LIBRARY)/dfsrlinux
+	sed 's/@MODULE@/sync/' debian/command.in > $(ROOT)/usr/sbin/dfsr-sync
+	sed 's/@MODULE@/admin/' debian/command.in > $(ROOT)/usr/sbin/dfsr-admin
+	sed 's/@MODULE@/receive/' debian/command.in > $(ROOT)/usr/sbin/dfsr-receive
+	sed 's/@MODULE@/probe/' debian/command.in > $(ROOT)/usr/sbin/dfsr-probe
+	sed 's/@MODULE@/dfsnd/' debian/command.in > $(ROOT)/usr/sbin/dfsnd
+	chmod 755 $(ROOT)/usr/sbin/*
+
+override_dh_installsystemd:
+	# Both wait for their configuration file (ConditionPathExists)
+	dh_installsystemd --name=dfsr-sync
+	dh_installsystemd --name=dfsnd
+
+override_dh_python3:
+	dh_python3
+	dh_python3 /usr/share/dfsr-linux

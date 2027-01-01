@@ -46,19 +46,33 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 
 ## Usage
 
-Requires Python 3.11, and on Debian `python3-samba`, `samba-dsdb-modules`
-(Samba's LDAP client), `python3-dnspython` and `python3-gssapi`. The host must be joined to the
-domain; run as root to use its machine account, or pass `--ccache` with an existing Kerberos ticket.
+On Debian 13, build the package and install it (not tested on other versions):
 
 ```sh
-python3 -m dfsrlinux.probe --partner fs1.example.test --group RG
-python3 -m dfsrlinux.dfsnd --map public=/srv/dfsroots/public --dry-run
+sudo apt install build-essential debhelper dh-python
+dpkg-buildpackage -us -uc -b
+sudo apt install ../dfsr-linux_*_all.deb
+```
+
+The host must be joined to the domain. Nothing runs until
+`/etc/dfsr-linux/dfsr-linux.conf` exists; then start it with
+`systemctl start dfsr-sync`. Installing a newer package restarts the service, and
+it continues where it was. State files and replicated data stay when the package
+is removed or purged.
+
+Run the commands as root to use the machine account, or pass `--ccache` with an
+existing Kerberos ticket. Without the package, `dfsr-sync` is
+`python3 -m dfsrlinux.sync`, and so on.
+
+```sh
+dfsr-probe --partner fs1.example.test --group RG
+dfsnd --map public=/srv/dfsroots/public --dry-run
 ```
 
 `dfsr-receive` writes into a directory that a Samba share serves:
 
 ```sh
-python3 -m dfsrlinux.receive --partner fs1.example.test \
+dfsr-receive --partner fs1.example.test \
     --group RG --folder data --target /srv/dfsr/data \
     --state /var/lib/dfsr-linux/data.db --share data --watch
 ```
@@ -81,12 +95,12 @@ old content for as long as the test ran.
 [etc/dfsr-linux.conf.example](etc/dfsr-linux.conf.example):
 
 ```sh
-python3 -m dfsrlinux.sync --config /etc/dfsr-linux/dfsr-linux.conf --check
-python3 -m dfsrlinux.sync --config /etc/dfsr-linux/dfsr-linux.conf
+dfsr-sync --check
+systemctl start dfsr-sync     # or: dfsr-sync --verbose
 ```
 
 `--check` changes nothing; it looks for each folder in AD and prints its partners.
-One process serves all folders, `systemd/dfsr-sync.service` runs it. For a single
+One process serves all folders. For a single
 folder, the arguments of `dfsr-receive` still work, without `--watch`.
 
 It needs root, port 135 and a keytab with the
@@ -162,7 +176,8 @@ Limits of `dfsr-receive`:
   `.dfsr-staging/foreign`.
 
 `dfsnd` only changes links and directories it created itself. If AD cannot be
-read completely, it changes nothing. A systemd unit is in `systemd/`.
+read completely, it changes nothing. Its service `dfsnd` starts when
+`/etc/default/dfsnd` exists, with `DFSND_ARGS="--map public=/srv/dfsroots/public"`.
 
 ## Tests
 

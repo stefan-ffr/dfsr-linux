@@ -1,5 +1,5 @@
 # Configuration of dfsr-sync. Copy it to /etc/dfsr-linux/dfsr-linux.conf and
-# check it with: dfsr-sync --config /etc/dfsr-linux/dfsr-linux.conf --check
+# check it with: dfsr-sync --check
 # Comments need a line of their own.
 
 [global]

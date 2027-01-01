@@ -1,0 +1,23 @@
+Source: dfsr-linux
+Section: net
+Priority: optional
+Maintainer: dfsr-linux <stefan-ffr@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), dh-python, python3 (>= 3.11)
+Standards-Version: 4.7.2
+Homepage: https://github.com/stefan-ffr/dfsr-linux
+Rules-Requires-Root: no
+
+Package: dfsr-linux
+Architecture: all
+Depends: ${misc:Depends}, ${python3:Depends},
+ python3 (>= 3.11), python3-dnspython, python3-gssapi, python3-samba,
+ samba, samba-dsdb-modules, samba-vfs-modules
+Recommends: krb5-user
+Description: DFS Replication and DFS namespaces for Samba
+ Makes a Samba server a member of Active Directory replication groups (DFS-R,
+ MS-FRS2), together with Windows servers or only between Samba servers. On
+ Samba domain controllers it replicates SYSVOL.
+ .
+ It also publishes domain-based DFS namespaces from Active Directory in Samba.
+ .
+ This is a beta. Keep a backup of everything that it replicates.
