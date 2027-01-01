@@ -52,6 +52,28 @@ class WritableDirectory(Directory):
             value, self._ldb.FLAG_MOD_REPLACE, name)
         self._write("change", dn, self._sam.modify, message)
 
+    def change(self, dn, values):
+        """Replace several values, or delete those that are []."""
+        message = self._ldb.Message(self._ldb.Dn(self._sam, dn))
+        for name, value in values.items():
+            message[name] = self._ldb.MessageElement(
+                value, self._ldb.FLAG_MOD_REPLACE, name)
+        self._write("change", dn, self._sam.modify, message)
+
+    def exchange(self, dn, name, old, new, others):
+        """Replace a value only if it is still the old one."""
+        message = self._ldb.Message(self._ldb.Dn(self._sam, dn))
+        for flag, value in ((self._ldb.FLAG_MOD_DELETE, old),
+                            (self._ldb.FLAG_MOD_ADD, new)):
+            message.add(self._ldb.MessageElement(value, flag, name))
+        for other, value in others.items():
+            message[other] = self._ldb.MessageElement(
+                value, self._ldb.FLAG_MOD_REPLACE, other)
+        self._write("change", dn, self._sam.modify, message)
+
+    def delete(self, dn):
+        self._write("delete", dn, self._sam.delete, dn)
+
     def delete_tree(self, dn):
         self._write("delete", dn, self._sam.delete, dn, ["tree_delete:1"])
 

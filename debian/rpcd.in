@@ -1,0 +1,15 @@
+#!/bin/sh
+# One of Samba's RPC servers, under the name of this link. samba-dcerpcd asks it
+# what it serves; leave out the pipe netdfs, which belongs to dfsnd, and TCP,
+# because port 135 belongs to dfsr-sync.
+server=/usr/libexec/samba/$(basename "$0")
+for argument; do
+	if [ "$argument" = --list-interfaces ]; then
+		"$server" "$@" | awk '
+			/^[0-9a-f]+-/ { skip = / netdfs$/ }
+			/ncacn_ip_tcp/ { next }
+			!skip'
+		exit
+	fi
+done
+exec "$server" "$@"

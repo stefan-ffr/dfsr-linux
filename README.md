@@ -24,7 +24,7 @@ affiliated with Microsoft or the Samba team.
 |---|---|---|
 | `dfsr-probe` | Opens a DFS-R connection to a partner: Kerberos, then CheckConnectivity, EstablishConnection, EstablishSession | against Windows Server 2022 in a Windows domain, and a simulated partner in a Samba AD |
 | `dfsr-receive` | Copies a partner's replicated folder and follows its changes: content, alternate data streams, NT ACLs, attributes, renames, deletions | against Windows Server 2022: about 1,800 objects compared from Windows, including after kills during the transfer |
-| `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open |
+| `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open. On a member server the Windows cmdlets and `dfsutil` create, change and remove namespaces, folders and targets |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
 | `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with two Windows Server 2022 in a full mesh: create, change, rename, move, delete, conflicts on all three servers, also while the service is killed repeatedly |
 | `dfsr-admin` | Creates and removes replication groups, folders, members and connections in AD without Windows tools | against Samba AD; not yet used for a group with Windows members |
@@ -195,9 +195,57 @@ Limits of `dfsr-receive`:
 - Files it does not know are never deleted. If one is in the way, it is moved to
   `.dfsr-staging/foreign`.
 
-`dfsnd` only changes links and directories it created itself. If AD cannot be
-read completely, it changes nothing. Its service `dfsnd` starts when
-`/etc/default/dfsnd` exists, with `DFSND_ARGS="--map public=/srv/dfsroots/public"`.
+### Namespaces
+
+Make a share for the namespace, with the same name, and restart `dfsnd`:
+
+```ini
+[public]
+    path = /srv/dfsroots/public
+    msdfs root = yes
+```
+
+`dfsnd` serves every namespace that has `\\<this host>\<share>` as a target in AD.
+It only changes links and directories it created itself. If AD cannot be read
+completely, it changes nothing. `DFSND_ARGS="--map public=/srv/dfsroots/public"` in
+`/etc/default/dfsnd` names them instead.
+
+#### With the Windows tools
+
+The Windows tools manage a namespace through its servers, on the pipe `netdfs`.
+Samba answers there itself, but knows only the functions of Windows NT 4. To give
+the pipe to `dfsnd`, on a member server (not on a DC):
+
+```ini
+[global]
+    rpc start on demand helpers = no
+```
+
+```sh
+systemctl restart dfs-dcerpcd dfsnd smbd
+```
+
+`dfs-dcerpcd` then runs Samba's other RPC services. Remove the line before you
+remove this package, or shares can no longer be listed. Now this works as on
+Windows, from any Windows computer with the DFS management tools:
+
+```powershell
+New-DfsnRoot -Path \\example.test\public -TargetPath \\linux1.example.test\public -Type DomainV2
+New-DfsnRootTarget -Path \\example.test\public -TargetPath \\fs1.example.test\public
+New-DfsnFolder -Path \\example.test\public\data -TargetPath \\fs1.example.test\data
+```
+
+As on Windows, whoever may change the namespace in AD may do this: domain
+administrators and those to whom it was delegated. To be a local administrator of
+the Linux server is not enough. Every change is logged with the account. The
+servers of a namespace tell each other about changes.
+
+- Only domain-based namespaces in the format of Windows Server 2008. Those of
+  Windows 2000 are served, but not managed. There are no stand-alone namespaces.
+- Permissions on folders (`Grant-DfsnAccess`), access-based enumeration, site
+  costs and in-site referrals are stored for the Windows servers, but Samba does
+  not act on them.
+- The graphical console has not been tested yet.
 
 ## Tests
 

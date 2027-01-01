@@ -8,6 +8,7 @@ an XML target list.
 import struct
 import xml.etree.ElementTree as ET
 from collections import namedtuple
+from xml.sax.saxutils import escape
 
 from .directory import DirectoryError
 
@@ -68,6 +69,20 @@ def parse_target_xml(data):
                               e.get("state", "online") == "online",
                               priority, int(e.get("priorityRank", "0"))))
     return targets
+
+
+def build_target_xml(targets):
+    """The opposite, as Windows writes it."""
+    lines = ['<?xml version="1.0" encoding="utf-16"?>',
+             '<targets majorVersion="2" minorVersion="0" targetCount="%d" '
+             'totalStringLengthInBytes="%d" xmlns="%s">' % (
+                 len(targets),
+                 sum(len((t.path + "\0").encode("utf-16-le")) for t in targets),
+                 XML_NS.strip("{}"))]
+    lines += ['  <target state="%s" priorityClass="%s" priorityRank="%d">%s</target>'
+              % ("online" if t.online else "offline", t.priority_class, t.rank,
+                 escape(t.path)) for t in targets]
+    return "\r\n".join(lines + ["</targets>"]).encode("utf-16")
 
 
 def _read_v2(directory, entry):
@@ -166,13 +181,23 @@ def parse_pkt(data):
 
 # --- both ------------------------------------------------------------------
 
+def container(directory):
+    return "CN=Dfs-Configuration,CN=System," + directory.base_dn
+
+
+def list_namespaces(directory):
+    """The names of all namespaces of the domain."""
+    return sorted({e.text("name") for e in directory.search(
+        container(directory), "sub",
+        "(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2))", ["name"])})
+
+
 def read_namespace(directory, name):
     """Read one namespace. Raises if it is missing or malformed."""
     from .directory import escape_filter
 
-    base = "CN=Dfs-Configuration,CN=System," + directory.base_dn
     found = directory.search(
-        base, "sub",
+        container(directory), "sub",
         "(&(name=%s)(|(objectClass=fTDfs)(objectClass=msDFS-Namespacev2)))"
         % escape_filter(name),
         ["objectClass", "name", "pKT", "msDFS-TargetListv2"])

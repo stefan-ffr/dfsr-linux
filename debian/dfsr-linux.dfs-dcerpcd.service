@@ -1,0 +1,23 @@
+[Unit]
+Description=Samba's RPC servers, without the one for DFS namespaces
+Documentation=https://github.com/stefan-ffr/dfsr-linux
+After=network.target
+Before=smbd.service dfsnd.service
+
+[Service]
+# Otherwise smbd starts them itself. Set this to let the Windows tools manage
+# the namespaces on this server, see README.md.
+ExecCondition=/bin/sh -c "testparm -s --parameter-name='rpc start on demand helpers' 2>/dev/null | grep -qix no"
+ExecStart=/usr/libexec/samba/samba-dcerpcd --foreground --no-process-group \
+    /usr/share/dfsr-linux/samba/rpcd_classic \
+    /usr/share/dfsr-linux/samba/rpcd_fsrvp \
+    /usr/share/dfsr-linux/samba/rpcd_lsad \
+    /usr/share/dfsr-linux/samba/rpcd_mdssvc \
+    /usr/share/dfsr-linux/samba/rpcd_spoolss \
+    /usr/share/dfsr-linux/samba/rpcd_winreg
+LimitNOFILE=16384
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

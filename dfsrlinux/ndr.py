@@ -64,6 +64,21 @@ class Reader:
             raise NdrError("string is not terminated")
         return raw[:-2].decode("utf-16-le", "surrogatepass")
 
+    def unique_string(self, limit):
+        """[unique, string] wchar_t *, or None"""
+        return self.conformant_string(limit) if self.u32() else None
+
+    def conformant_string(self, limit):
+        """[string] wchar_t *"""
+        size = self.u32()
+        value = self.string(limit)
+        if size < len(value.encode("utf-16-le", "surrogatepass")) // 2 + 1:
+            raise NdrError("invalid array bounds")
+        return value
+
+    def rest(self):
+        return self._data[self._offset:]
+
     def finish(self):
         if self._offset != len(self._data):
             raise NdrError("%d unexpected bytes at the end"

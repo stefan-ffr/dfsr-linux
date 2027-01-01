@@ -178,7 +178,7 @@ class _Connection:
         results = self._results(pdu)
         if pdu.kind == BIND:
             self._max_send = max(1432, min(MAX_FRAGMENT, pdu.field("<H", 18)))
-        address = b"%d\0" % self._server.port if pdu.kind == BIND else b""
+        address = self._server.own_address if pdu.kind == BIND else b""
         body = struct.pack("<HHIH", MAX_FRAGMENT, MAX_FRAGMENT,
                            pdu.field("<I", 20) or next(_groups) & 0x7FFFFFFF,
                            len(address)) + address
@@ -347,6 +347,7 @@ class Server:
             (address, port), family=family,
             dualstack_ipv6=address == "::" and socket.has_dualstack_ipv6())
         self.port = self._sock.getsockname()[1]
+        self.own_address = b"%d\0" % self.port
         self._lock = threading.Lock()
         self._connections = set()
         threading.Thread(target=self._accept, daemon=True).start()

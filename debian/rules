@@ -26,11 +26,18 @@ override_dh_auto_install:
 	sed 's/@MODULE@/probe/' debian/command.in > $(ROOT)/usr/sbin/dfsr-probe
 	sed 's/@MODULE@/dfsnd/' debian/command.in > $(ROOT)/usr/sbin/dfsnd
 	chmod 755 $(ROOT)/usr/sbin/*
+	# Samba's RPC servers without the pipe netdfs, which dfsnd serves
+	install -d $(LIBRARY)/samba
+	install -m 755 debian/rpcd.in $(LIBRARY)/samba/without-netdfs
+	for name in classic fsrvp lsad mdssvc spoolss winreg; do \
+		ln -s without-netdfs $(LIBRARY)/samba/rpcd_$$name || exit 1; done
 
 override_dh_installsystemd:
-	# Both wait for their configuration file (ConditionPathExists)
+	# All do nothing without configuration: dfsr-linux.conf, a share with
+	# msdfs root = yes, rpc start on demand helpers = no
 	dh_installsystemd --name=dfsr-sync
 	dh_installsystemd --name=dfsnd
+	dh_installsystemd --name=dfs-dcerpcd
 
 override_dh_python3:
 	dh_python3

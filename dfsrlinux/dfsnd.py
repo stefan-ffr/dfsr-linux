@@ -1,22 +1,33 @@
 """dfsnd: publish domain-based DFS namespaces from AD in a Samba share.
 
-Each --map NAMESPACE=DIRECTORY mirrors one namespace into the directory of a
-share that has "msdfs root = yes". If AD cannot be read, the existing links stay
-as they are.
+It serves the namespaces that have \\\\<this host>\\<share> as a target in AD, if
+the share has "msdfs root = yes", or those given with --map NAMESPACE=DIRECTORY.
+If AD cannot be read, the existing links stay as they are.
+
+If smb.conf says "rpc start on demand helpers = no", it also serves the pipe
+netdfs, so that the Windows tools can manage the namespaces here.
 """
 
 import argparse
+import contextlib
+import json
 import logging
 import os
+import queue
 import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
+import time
 
-from .directory import Directory, DirectoryError, DomainControllers
+from . import dfsnm, nsadmin, pipeserver
+from .admin import WritableDirectory
+from .directory import (Directory, DirectoryError, DomainControllers,
+                        load_smb_conf)
 from .linktree import LinkTree
-from .namespaces import read_namespace
+from .namespaces import list_namespaces, read_namespace
 
 log = logging.getLogger("dfsnd")
 
@@ -39,6 +50,56 @@ def is_root_target(namespace, host):
     short = host.split(".")[0].casefold()
     return any(t.path.strip("\\").split("\\")[0].split(".")[0].casefold() == short
                for t in namespace.targets)
+
+
+def own_names(lp, host):
+    short = host.split(".")[0]
+    return {n.lower() for n in (
+        short, "%s.%s" % (short, lp.get("realm").lower()),
+        lp.get("netbios name"))}
+
+
+def dfs_shares(lp):
+    """{share: directory} of shares for namespaces"""
+    return {name: lp.get("path", name) for name in lp.services()
+            if name not in ("homes", "printers") and lp.get("msdfs root", name)
+            and os.path.isabs(lp.get("path", name) or "")}
+
+
+def find_maps(directory, lp, host):
+    """[(namespace, directory)] for which AD names this host."""
+    names = own_names(lp, host)
+    shares = {name.lower(): path for name, path in dfs_shares(lp).items()}
+    maps = []
+    for name in list_namespaces(directory):
+        try:
+            targets = read_namespace(directory, name).targets
+        except DirectoryError as e:
+            raise DirectoryError("cannot tell who serves %s: %s" % (name, e)) from e
+        for target in targets:
+            server, _, share = target.path.strip("\\").partition("\\")
+            if server.lower() in names and share.lower() in shares:
+                maps.append((name, shares[share.lower()]))
+                break
+    return maps
+
+
+def clean_up(maps, state_dir):
+    """Remove the links of namespaces that are no longer served."""
+    path = os.path.join(state_dir, "maps.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            before = [tuple(m) for m in json.load(f)]
+    except FileNotFoundError:
+        before = []
+    for name, root in before:
+        if (name, root) not in maps:
+            log.info("%s is no longer served", name)
+            LinkTree(root, state_path(state_dir, name), False).sync([])
+    if before != maps:
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            json.dump(maps, f)
+        os.replace(path + ".new", path)
 
 
 def sync_once(directory, maps, state_dir, host, dry_run=False):
@@ -76,8 +137,9 @@ def main(argv=None):
     p.add_argument("--dc", action="append",
                    help="use only this domain controller (FQDN, repeatable) "
                         "instead of those in DNS")
-    p.add_argument("--map", required=True, action="append", type=parse_map,
-                   metavar="NAMESPACE=DIR", dest="maps")
+    p.add_argument("--map", action="append", type=parse_map,
+                   metavar="NAMESPACE=DIR", dest="maps",
+                   help="default: all namespaces that name this host in AD")
     p.add_argument("--state-dir", default="/var/lib/dfsnd")
     p.add_argument("--interval", type=int, default=60,
                    help="seconds between runs (default: 60)")
@@ -96,24 +158,105 @@ def main(argv=None):
     if not args.dry_run:
         os.makedirs(args.state_dir, mode=0o750, exist_ok=True)
 
-    stop = threading.Event()
+    stop, wake = threading.Event(), threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+        # In a thread, because this one may be waiting for the same event.
+        signal.signal(sig, lambda *_: (stop.set(), threading.Thread(
+            target=wake.set).start()))
 
     controllers = DomainControllers(args.dc)
+    pipe = None
+    management = not (args.once or args.dry_run) and manageable(
+        load_smb_conf(args.smb_conf))
     while True:
+        if management and not (pipe and pipe.in_place()):
+            try:
+                pipe = serve_management(args, wake.set)
+            except (OSError, RuntimeError) as e:
+                log.error("cannot serve the pipe netdfs: %s", e)
         # A new connection per run: tickets expire and DCs restart.
         try:
             dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
-            ok = sync_once(Directory(dc, lp, creds), args.maps,
-                           args.state_dir, args.host, args.dry_run)
+            directory = Directory(dc, lp, creds)
+            maps = args.maps or find_maps(directory, lp, args.host)
+            ok = sync_once(directory, maps, args.state_dir, args.host,
+                           args.dry_run)
+            if not args.maps and not args.dry_run:
+                clean_up(maps, args.state_dir)
         except (DirectoryError, RuntimeError, OSError) as e:
             log.error("%s; links unchanged", e)
             ok = False
         if args.once or args.dry_run:
             return 0 if ok else 1
-        if stop.wait(args.interval):
+        wake.wait(args.interval)
+        wake.clear()
+        if stop.is_set():
             return 0
+
+
+NOTIFY_TIMEOUT = 30
+MANAGEMENT_LIFETIME = 60
+
+
+def notify_others(smb_conf, targets):
+    """Blocks for a while if a server does not answer."""
+    for path, host in targets:
+        try:
+            done = subprocess.run(
+                [sys.executable, "-m", "dfsrlinux.nsnotify", smb_conf or "",
+                 path, host], timeout=NOTIFY_TIMEOUT, capture_output=True,
+                text=True, cwd=os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__))))
+            error = done.stderr.strip() if done.returncode else ""
+        except subprocess.TimeoutExpired:
+            error = "%s does not answer" % host
+        if error:
+            log.info("%s: the change is seen there later: %s", path, error)
+
+
+def manageable(lp):
+    """Is the pipe netdfs free, because Samba's own RPC servers run without it
+    in dfs-dcerpcd.service?"""
+    return not lp.get("rpc start on demand helpers")
+
+
+def serve_management(args, changed):
+    # Like the Windows tools, write to the PDC emulator.
+    controllers = DomainControllers(args.dc, writing=True)
+    lock = threading.Lock()
+    notices = queue.Queue()
+    login = []  # directory, lp, until when
+
+    @contextlib.contextmanager
+    def management(sids):
+        with lock:
+            if not login or login[2] < time.monotonic():
+                dc, lp, creds = controllers.login(args.smb_conf, args.ccache)
+                login[:] = [WritableDirectory(dc, lp, creds), lp,
+                            time.monotonic() + MANAGEMENT_LIFETIME]
+            directory, lp, _ = login
+            try:
+                yield nsadmin.Management(
+                    directory, lp.get("realm"), own_names(lp, args.host),
+                    dfs_shares(lp), sids)
+            except (DirectoryError, OSError, RuntimeError):
+                login.clear()
+                raise
+
+    def notify():
+        while True:
+            notify_others(args.smb_conf, notices.get())
+
+    def done(targets):
+        changed()
+        if targets:
+            notices.put(targets)
+
+    threading.Thread(target=notify, daemon=True).start()
+    lp = load_smb_conf(args.smb_conf)
+    return pipeserver.PipeServer(
+        os.path.join(lp.get("ncalrpc dir"), "np", "netdfs"), dfsnm.INTERFACE,
+        dfsnm.Handler(management, done))
 
 
 if __name__ == "__main__":

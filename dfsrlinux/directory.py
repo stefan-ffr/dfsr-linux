@@ -245,6 +245,9 @@ class Directory:
         scopes = {"base": self._ldb.SCOPE_BASE,
                   "one": self._ldb.SCOPE_ONELEVEL,
                   "sub": self._ldb.SCOPE_SUBTREE}
+        # Without this, a security descriptor is missing for all who may not
+        # read its SACL as well. 7: owner, group, DACL.
+        controls = (["sd_flags:1:7"] if "nTSecurityDescriptor" in attrs else [])
         entries = []
         cookie = ""
         while True:
@@ -254,7 +257,7 @@ class Directory:
             try:
                 result = self._sam.search(
                     base=base, scope=scopes[scope], expression=expression,
-                    attrs=attrs, controls=[control])
+                    attrs=attrs, controls=controls + [control])
             except self._ldb.LdbError as e:
                 if e.args[0] == self._ldb.ERR_NO_SUCH_OBJECT:
                     return []

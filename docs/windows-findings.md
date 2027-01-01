@@ -104,10 +104,38 @@ After many failures Windows waits several minutes before it connects again.
 
 - `dfsnd` reads both formats (`DomainV2`, `DomainV1`) as written by Windows.
 - A Windows client follows the links in `\\<linux host>\<namespace>`.
-- `New-DfsnRootTarget` refuses a Samba server ("The requested object could not
-  be found"). Adding the target to `msDFS-TargetListv2` in AD directly works;
-  Windows then lists it as a root target. `totalStringLengthInBytes` is the sum
-  of `2 * (length + 1)` over all targets.
+- `New-DfsnRootTarget` refuses a server with Samba's own `netdfs` ("The requested
+  object could not be found"): it asks for the version (operation 0) and then
+  calls NetrDfsAddRootTarget (23), which Samba does not know. With `dfsnd` on the
+  pipe it works. `totalStringLengthInBytes` in `msDFS-TargetListv2` is the sum of
+  `2 * (length + 1)` over all targets.
 - With that entry, clients use the Samba host through `\\<domain>\<namespace>`,
   also after the referrals expire. One deviation is open, see
   [samba-findings.md](samba-findings.md).
+
+### Managing namespaces ([MS-DFSNM])
+
+Answers of Windows Server 2022 were recorded and compared byte by byte with those
+of `dfsnd`. They only differ in the numbers of pointers.
+
+- Before it calls NetrDfsAddRootTarget, the tool grants the computer account of
+  the new server access to the anchor of the namespace in AD. The server then
+  writes to AD with its own account.
+- The server does not ask whether the caller is a local administrator. A computer
+  account with access to the anchor, but without any rights on the server, can
+  change the namespace. An account without access cannot.
+- Servers can delete links in AD, but not with the "tree delete" control.
+- The tools send paths with two, one or no backslash at the beginning.
+- NetrDfsGetSupportedNamespaceVersion returns version 2 with the capability
+  ABDE for the domain, and version 1 in addition for stand-alone namespaces if
+  asked about the server.
+- NetrDfsEnum returns ERROR_NOT_SUPPORTED, only NetrDfsEnumEx works. Level 7 of
+  NetrDfsGetInfo returns a GUID of zeros. The size of the metadata is 0.
+- A removed link leaves a dynamic object `deletedlink-<GUID>`. A link that is
+  moved keeps its object. A link to another namespace gets `Interlink=on`.
+- After a change, the server calls NetrDfsSetInfo with
+  DFS_VOLUME_STATE_RESYNCHRONIZE on the others, with the path
+  `\\<server>\<namespace>`. Windows accepts the same from `dfsnd` and shows the
+  change within seconds.
+- `Get-DfsnRoot -Path` failed in the lab also for namespaces that only Windows
+  serves; `-Domain` and `-ComputerName` work.

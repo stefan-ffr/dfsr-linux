@@ -84,3 +84,21 @@ ENOENT for it (Samba 4.22). It works with a name relative to the working
 directory. `dfsrlinux/filestore.py` therefore calls it in a thread with a working
 directory of its own and checks before and after that the name still stands for
 the opened file.
+
+## The pipe `netdfs`
+
+Samba's `netdfs` says that it is Windows NT 4 and has no operation above 22. It
+is part of `rpcd_classic`, together with `srvsvc`, and cannot be switched off. But
+`samba-dcerpcd` can run as a service of its own (`rpc start on demand helpers =
+no`), and asks each `rpcd_*` program for its interfaces with
+`--list-interfaces`. A wrapper around these programs leaves `netdfs` out. smbd
+then connects to whatever listens on `<ncalrpc dir>/np/netdfs` and hands over the
+identity of the client ("named pipe auth", level 8 in Samba 4.22). This protocol
+is internal to Samba and can change.
+
+## Smaller traps in the Python bindings
+
+- `nTSecurityDescriptor` is missing without any error if the account may not read
+  the SACL. The control `sd_flags:1:7` asks for the rest.
+- `security.token`: `len(token.sids)` is `num_sids`, also right after assigning a
+  longer list. `num_sids` has to be set first.
