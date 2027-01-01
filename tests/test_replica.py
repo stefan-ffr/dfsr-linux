@@ -2,6 +2,7 @@
 
 import logging
 import os
+import random
 import shutil
 import tempfile
 import unittest
@@ -391,6 +392,110 @@ class TwoWay(unittest.TestCase):
         with self.assertRaises(server.Busy):
             self.a.replica.open(uid)
         self.assertEqual(self.a.scanner.scan(), 2)
+
+    def test_changed_here_while_receiving(self):
+        self.fill()
+        self.a.write("one", b"a")
+        self.a.write("text", b"from a")
+        self.a.scanner.scan()
+        todo = ["text", "local"]
+
+        def change():
+            while todo:
+                self.b.write(todo.pop(), b"from b")
+            self.b.scanner.scan()
+
+        with mock.patch.object(self.b.receiver, "_pause", change):
+            self.assertEqual(self.b.fetch_from(self.a), (1, 0, 0, 0))
+        tree = self.sync()
+        self.assertEqual((tree["text"], tree["local"], tree["one"]),
+                         (b"from b", b"from b", b"a"))
+
+    def test_random_changes_while_receiving(self):
+        for seed in range(15):
+            with self.subTest(seed=seed):
+                chance = random.Random(seed)
+
+                def change(member):
+                    found = sorted(member.tree().items())
+                    dirs = [""] + [n for n, c in found if c is None]
+                    place = os.path.join(chance.choice(dirs),
+                                         "n%d" % chance.randrange(12))
+                    old = chance.choice(found)[0] if found else None
+                    what = chance.randrange(5)
+                    full = member.path(place)
+                    if what == 0 and not os.path.exists(full):
+                        os.mkdir(full)
+                    elif what in (1, 2) and not os.path.isdir(full):
+                        member.write(place, chance.randbytes(50))
+                    elif what == 3 and old and not os.path.exists(full) \
+                            and not (place + "/").startswith(old + "/"):
+                        os.rename(member.path(old), full)
+                    elif what == 4 and old:
+                        if os.path.isdir(member.path(old)):
+                            shutil.rmtree(member.path(old))
+                        else:
+                            os.remove(member.path(old))
+
+                def pause(receiving):
+                    member = (self.a if receiving is self.a.receiver else self.b)
+                    if chance.random() < .5:
+                        change(member)
+                    if chance.random() < .5:
+                        member.scanner.scan()
+
+                with mock.patch.object(receiver.Receiver, "_pause", pause):
+                    for _ in range(12):
+                        for member in (self.a, self.b):
+                            for _ in range(chance.randrange(6)):
+                                change(member)
+                            member.scanner.scan()
+                        self.a.fetch_from(self.b)
+                        self.b.fetch_from(self.a)
+                self.sync(8)
+
+
+class TwoWayWithScans(TwoWay):
+    """The same while the scanner works in every pause of the receiver."""
+
+    def setUp(self):
+        super().setUp()
+
+        def pause(receiving):
+            (self.a if receiving is self.a.receiver else self.b).scanner.scan()
+        patch = mock.patch.object(receiver.Receiver, "_pause", pause)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    # The scanner finds the local change in time, so there is no conflict.
+
+    def test_change_that_was_not_scanned_yet_is_kept(self):
+        self.fill()
+        self.a.write("text", b"from a")
+        self.a.scanner.scan()
+        self.b.write("text", b"from b")
+        self.b.fetch_from(self.a)
+        self.assertEqual(self.sync()["text"], b"from b")
+
+    def test_directory_renamed_here_filled_there(self):
+        self.fill()
+        self.b.write("dir/new", b"new")
+        self.b.scanner.scan()
+        os.rename(self.a.path("dir"), self.a.path("renamed"))
+        self.assertEqual(self.a.fetch_from(self.b).failed, 0)
+        self.assertEqual(set(self.sync()), {
+            "renamed", "renamed/new", "renamed/large", "empty", "text"})
+
+    def test_local_change_survives_an_update_that_cannot_be_stored(self):
+        self.a.write("file", b"old")
+        self.sync()
+        self.b.write("file", b"only here")
+        self.a.write("file", b"newer")
+        self.a.scanner.scan()
+        with mock.patch.object(self.b.receiver, "_store",
+                               side_effect=receiver.Unsupported("test")):
+            self.assertEqual(self.b.fetch_from(self.a), (0, 0, 0, 0))
+        self.assertEqual(self.sync(), {"file": b"only here"})
 
 
 if __name__ == "__main__":

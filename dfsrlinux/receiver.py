@@ -382,6 +382,7 @@ class Receiver:
         self.root_uid = (folder, 1)
         self.acls = acls
         self.lock = threading.RLock()  # for everything that changes something
+        self._receiving = threading.Lock()  # one partner after the other
         self.changed = lambda: None    # called when partners have to look again
         self._partner = []             # version vector of the partner
         state.bind(folder, self.root)
@@ -681,6 +682,11 @@ class Receiver:
                 continue
             if record and record.order >= order(update):
                 staged = self._staged(uid)
+                if (not record.raw and record.state == PRESENT
+                        and uid != self.root_uid
+                        and (record.parent, record.name)
+                        != (update.parent, clean(update.name))):
+                    continue  # never trust a place that _store() did not check
                 if (record.order == order(update) and not record.raw
                         and not staged):  # from a state file of format 1
                     if record.state == PRESENT:
@@ -718,6 +724,10 @@ class Receiver:
                 break
             for update in ready:
                 del live[update.uid]
+                self._pause()
+                if self._outdated(update):
+                    log.info("%s is newer here", update.name)
+                    continue
                 self._written = None
                 try:
                     self._require_parent(update)
@@ -763,6 +773,8 @@ class Receiver:
                                          durable=not recorded)
                     stored += 1
         for uid, update in dead.items():
+            if self._outdated(update):
+                continue
             if self._staged(uid):
                 try:
                     self._dispose(uid, self.state.get(uid))
@@ -874,8 +886,26 @@ class Receiver:
         """One complete run. Return (Result, generation)."""
         folder = self.root_uid[0]
         generation, vector = transport.version_vector(connection, folder)
-        with self.lock:
+        with self._receiving, self.lock:
             return self._synchronize(transport, connection, vector), generation
+
+    def _pause(self):
+        """Let the scanner work between two objects.
+
+        It finds the same as after an interruption at this point.
+        """
+        self.lock.release()
+        try:
+            time.sleep(0.001)  # locks are not fair
+        finally:
+            self.lock.acquire()
+
+    def _outdated(self, update):
+        """Has the object been changed locally during a pause?"""
+        record = self.state.get(update.uid)
+        return (record is not None and split_key(record.gvsn)[0] == self.state.db
+                and record.order > order(update)
+                and not self._staged(update.uid))
 
     def _synchronize(self, transport, connection, vector):
         folder = self.root_uid[0]
