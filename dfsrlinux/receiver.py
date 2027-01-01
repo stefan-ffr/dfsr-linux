@@ -840,8 +840,12 @@ class Receiver:
             uid for uid in latest
             if getattr(self.state.get(uid), "state", None) == SKIPPED}
 
+        self._losers = self._losing_directories(live, dead)
+
         # Clear all names first, so swapped or reused names do not collide.
         for uid, update in latest.items():
+            if uid in self._losers:
+                continue
             record = self.state.get(uid)
             if record and record.state == PRESENT and uid != self.root_uid and (
                     uid in dead
@@ -918,6 +922,16 @@ class Receiver:
         for uid, update in dead.items():
             if self._outdated(update):
                 continue
+            record = self.state.get(uid)
+            if uid in self._losers and record.state == PRESENT:
+                if failed:
+                    continue  # the winner may be missing, so try again
+                if (record.parent, record.name) != (update.parent,
+                                                    clean(update.name)):
+                    log.info("%s becomes a new object", record.name)
+                    self.state.put(update, GONE)
+                    continue
+                self._move_away(uid, record)
             if self._staged(uid):
                 record = self.state.get(uid)
                 try:
@@ -984,7 +998,7 @@ class Receiver:
                     continue
                 other = unpack(record.raw)
                 log.warning("conflict: two objects are named %s", update.name)
-                if order(other) > order(update):
+                if order(other) > order(update) and uid not in self._losers:
                     if self._staged(update.uid):
                         self._keep_foreign(key(update.uid), self._staging_fd)
                     self._bury(update)
@@ -997,6 +1011,25 @@ class Receiver:
             finally:
                 os.close(parent)
         return False
+
+    def _losing_directories(self, live, dead):
+        """Directories here that have lost their name to one in live.
+
+        They must not be cleared away: _merge() gives their entries, which the
+        partner could not store, to the winner when it is created."""
+        winners = {(u.parent, fold(u.name)) for u in live.values()
+                   if u.is_directory}
+        losers = set()
+        for uid, update in dead.items():
+            record = self.state.get(uid)
+            if (update.name_conflict and record and record.state == PRESENT
+                    and record.directory and record.raw
+                    and not self._staged(uid)
+                    and (record.parent, record.name) == (update.parent,
+                                                         clean(update.name))
+                    and (record.parent, fold(record.name)) in winners):
+                losers.add(uid)
+        return losers
 
     def _merge(self, uid, loser, winner, name, parent):
         """The directory becomes the winner, its entries stay."""

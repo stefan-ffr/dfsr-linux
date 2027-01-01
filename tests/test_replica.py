@@ -261,6 +261,27 @@ class TwoWay(unittest.TestCase):
             {"both", "both/a", "both/b", "both/below", "both/below/a",
              "both/below/b"})
 
+    def test_outer_and_inner_directory_have_different_winners(self):
+        self.fill()
+        for member, name in ((self.b, "b"), (self.a, "a")):
+            os.makedirs(member.path("both/below"))
+            member.write("both/below/" + name, name.encode())
+        # The creation time decides first. b wins outside, a inside.
+        times = {self.a: {"both": 1, "below": 2}, self.b: {"both": 2, "below": 1}}
+        for member in (self.a, self.b):
+            member.scanner.scan()
+            for uid, record in member.state.objects():
+                if record.name in times[member]:
+                    update = receiver.unpack(record.raw)
+                    member.state.put(update._replace(
+                        created=update.created + times[member][record.name]
+                        * 10 ** 7), record.state)
+                    member.state.see(uid, record.seen)
+        tree = self.sync(6)
+        self.assertEqual({n for n in tree if n.startswith("both")},
+                         {"both", "both/below", "both/below/a", "both/below/b"})
+        self.assertEqual(self.a.kept() + self.b.kept(), [])
+
     def test_merged_directory_is_fetched_again_after_an_error(self):
         os.mkdir(self.b.path("both"))
         self.b.write("both/b", b"b")
