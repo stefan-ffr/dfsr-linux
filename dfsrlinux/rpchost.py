@@ -2,12 +2,15 @@
 
 The Windows tools for DFS-R accept a path like D:\\Data on a server only if it
 has the administrative share D$: of the type "special", for the path D:\\.
-Samba reports such a share as an ordinary one for C:\\srv\\dfsr. So the pipe
-srvsvc goes through here. Everything passes unchanged, except answers about the
-share of the base directory in dfsr-linux.conf.
+Samba reports such a share as an ordinary one for C:\\srv\\dfsr. And DFS
+Management does not create a namespace on a share that is one already, which
+Samba says of every share with "msdfs root = yes". So the pipe srvsvc goes
+through here. Everything else passes unchanged. The pipe svcctl is served here,
+see scmr.py.
 """
 
 import configparser
+import json
 import logging
 import os
 import re
@@ -19,10 +22,11 @@ import sys
 import threading
 import time
 
-from . import dcerpc, pipeserver
+from . import dcerpc, ndr, pipeserver, scmr
 
 PIPES = "/run/samba/ncalrpc/np"
 SRVSVC = os.path.join(PIPES, "srvsvc")
+SVCCTL = os.path.join(PIPES, "svcctl")
 SAMBA = SRVSVC + ".samba"  # where Samba's own socket is moved to
 START_TIMEOUT = 60
 HEADER = 16
@@ -31,6 +35,8 @@ FIRST, LAST, OBJECT = 1, 2, 0x80
 SHARE_ENUM, SHARE_GET_INFO, SHARE_ENUM_STICKY = 15, 16, 36
 CORRECTED = SHARE_ENUM, SHARE_GET_INFO, SHARE_ENUM_STICKY
 SPECIAL = 0x80000000
+DFS_FLAGS, IN_DFS, DFS_ROOT = 1005, 1, 2
+NAMESPACES = "/var/lib/dfsnd/maps.json"  # written by dfsnd
 MAX_PENDING = 256
 
 log = logging.getLogger("dfs-rpc")
@@ -54,8 +60,29 @@ def drive_shares(config="/etc/dfsr-linux/dfsr-linux.conf", smb_conf=None):
             == os.path.realpath(base)}
 
 
-def correct(opnum, stub, drives):
-    """The answer of srvsvc, with the drives as Windows would describe them."""
+def is_namespace(share, smb_conf=None, maps=NAMESPACES):
+    """Does dfsnd publish a namespace on this share?"""
+    from .config import load_smb_conf
+
+    path = load_smb_conf(smb_conf).get("path", share)
+    try:
+        with open(maps, encoding="utf-8") as f:
+            return path in [root for _, root in json.load(f)]
+    except FileNotFoundError:
+        return False
+
+
+def read_question(stub):
+    """(name of the share, level) from the request of NetrShareGetInfo"""
+    reader = ndr.Reader(stub)
+    reader.unique_string(1024)
+    reader.align(4)
+    name = reader.conformant_string(1024)
+    return name, reader.u32()
+
+
+def correct(opnum, question, stub, drives, namespace=is_namespace):
+    """The answer of srvsvc as Windows would give it."""
     from samba.dcerpc import srvsvc
     from samba.ndr import ndr_pack_out, ndr_unpack_out
 
@@ -63,10 +90,15 @@ def correct(opnum, stub, drives):
             SHARE_GET_INFO: srvsvc.NetShareGetInfo,
             SHARE_ENUM_STICKY: srvsvc.NetShareEnum}[opnum]()
     if opnum == SHARE_GET_INFO:
-        # Its level is only in the request, but also starts the answer
-        call.in_level = struct.unpack_from("<I", stub)[0]
+        name, call.in_level = read_question(question)
     ndr_unpack_out(call, stub)
     if opnum == SHARE_GET_INFO:
+        if call.in_level == DFS_FLAGS:
+            info = call.out_info
+            if not (info and info.dfs_flags & DFS_ROOT) or namespace(name):
+                return stub
+            info.dfs_flags &= ~(IN_DFS | DFS_ROOT)
+            return ndr_pack_out(call)
         shares = [call.out_info]
     else:
         shares = getattr(call.out_info_ctr.ctr, "array", None) or []
@@ -112,7 +144,8 @@ class Corrector:
         if kind == REQUEST and flags & FIRST and len(pdu) >= HEADER + 8:
             opnum = struct.unpack_from("<H", pdu, 22)[0]
             if opnum in CORRECTED and len(self._calls) < MAX_PENDING:
-                self._calls[pdu[12:16]] = opnum
+                # only the first fragment, which is enough for the name
+                self._calls[pdu[12:16]] = opnum, pdu[HEADER + 8:]
 
     def response(self, pdu):
         """The PDUs to pass on instead of this one."""
@@ -134,12 +167,12 @@ class Corrector:
         if not pdu[3] & LAST:
             return []
         del self._parts[call]
-        return self._correct(self._calls.pop(call), parts)
+        return self._correct(*self._calls.pop(call), parts)
 
-    def _correct(self, opnum, parts):
+    def _correct(self, opnum, question, parts):
         stub = b"".join(part[HEADER + 8:] for part in parts)
         try:
-            new = correct(opnum, stub, self._drives())
+            new = correct(opnum, question, stub, self._drives())
         except Exception as e:  # whatever it is, the client can have the answer
             log.warning("cannot correct an answer about shares: %r", e)
             return parts
@@ -227,22 +260,23 @@ def _remove(path):
 def main():
     """rpchost COMMAND...: the command line of samba-dcerpcd"""
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-    for path in SRVSVC, SAMBA:  # left over
+    for path in SRVSVC, SVCCTL, SAMBA:  # left over
         _remove(path)
     child = subprocess.Popen(sys.argv[1:])
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     end = time.monotonic() + START_TIMEOUT
     while child.poll() is None and time.monotonic() < end:
-        if os.path.exists(SRVSVC):
+        if os.path.exists(SRVSVC) and os.path.exists(SVCCTL):
             # A socket can still be reached after it was renamed
             os.rename(SRVSVC, SAMBA)
             Relay(SRVSVC, SAMBA)
-            log.info("serving the pipe srvsvc")
+            pipeserver.PipeServer(SVCCTL, scmr.INTERFACE, scmr.Handler())
+            log.info("serving the pipes srvsvc and svcctl")
             break
         time.sleep(0.05)
     else:
         if child.poll() is None:
-            log.error("Samba does not serve the pipe srvsvc")
+            log.error("Samba does not serve the pipes srvsvc and svcctl")
             child.terminate()
             child.wait()
             return 1

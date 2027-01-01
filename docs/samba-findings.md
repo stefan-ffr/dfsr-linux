@@ -54,6 +54,27 @@ and its connections works.
 corrects type and path of the one share that stands for the base directory. With
 that, `Set-DfsrMembership` accepts the path.
 
+## Samba's service control manager and Windows
+
+DFS Management asks for the service `dfsr` before it adds a member. Samba can offer
+a script under that name (`svcctl list = dfsr`), but Windows cannot use the answers
+(4.22.11, seen with Windows Server 2022):
+
+- `EnumServicesStatusW` puts the names right behind the entries. The client turns
+  the entries into larger ones in the same buffer and overwrites the first names.
+  Windows puts the names at the end of the buffer.
+- `GetServiceDisplayNameW` ends in "The stub received bad data" (1783).
+- `QueryServiceStatus` for such a script is refused with "Access is denied".
+
+So `dfsrlinux/scmr.py` serves the pipe `svcctl` itself.
+
+## Every msdfs root counts as a namespace
+
+`NetrShareGetInfo` at level 1005 returns the flags `DFS` and `DFS_ROOT` for each
+share with `msdfs root = yes`. DFS Management then refuses to create a namespace
+there: "The server you specified already hosts a namespace with this name."
+`dfsrlinux/rpchost.py` removes the flags until the namespace exists.
+
 ## Python: authenticated generic RPC connections crash
 
 `samba.dcerpc.ClientConnection(binding, (uuid, version), lp, creds)` segfaults

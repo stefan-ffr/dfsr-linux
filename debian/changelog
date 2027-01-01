@@ -4,5 +4,6 @@ dfsr-linux (0.1.0~b1) unstable; urgency=medium
   * The Windows tools can manage namespaces on this server.
   * dfsn-admin manages namespaces without Windows.
   * Set-DfsrMembership accepts a path like D:\Data for this server.
+  * DFS Management works with this server, and Windows shows its services.
 
  -- dfsr-linux <stefan-ffr@users.noreply.github.com>  Fri, 01 Jan 2027 18:00:00 +0100

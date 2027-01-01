@@ -276,7 +276,15 @@ servers of a namespace tell each other about changes.
 - Permissions on folders (`Grant-DfsnAccess`), access-based enumeration, site
   costs and in-site referrals are stored for the Windows servers, but Samba does
   not act on them.
-- The graphical console has not been tested yet.
+- The console (DFS Management) works, too: wizards for namespaces and replication
+  groups, folders, servers, delegation. The share of a new namespace must exist in
+  `smb.conf` first (`msdfs root = yes`). The wizard cannot suggest its path, enter
+  it under *Edit Settings* as `C:\srv\dfsroots\public`. When you delete a
+  namespace, a warning says that the share stays. Diagnostic reports need WMI and
+  do not work.
+- `Get-Service`, `sc` and the Services console show and control `dfsr-sync` as
+  *DFSR* and `dfsnd` as *Dfs*, for local administrators of the server. The services
+  that Samba lists otherwise (Spooler, Netlogon and others) are not shown.
 
 ## Tests
 

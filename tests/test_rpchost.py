@@ -28,7 +28,8 @@ class Corrector(unittest.TestCase):
     def setUp(self):
         self.corrector = rpchost.Corrector(lambda: {"d$": "D:\\"})
         patch = mock.patch.object(
-            rpchost, "correct", lambda opnum, stub, drives: stub.upper() * 2)
+            rpchost, "correct", lambda opnum, question, stub, drives:
+            stub.upper() * 2)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -135,12 +136,31 @@ class Correct(unittest.TestCase):
         call.out_info_ctr, call.out_totalentries = info, 2
         call.out_resume_handle = 0
         stub = ndr_pack_out(call)
-        self.assertEqual(rpchost.correct(15, stub, {}), stub)
+        self.assertEqual(rpchost.correct(15, b"", stub, {}), stub)
         new = srvsvc.NetShareEnumAll()
-        ndr_unpack_out(new, rpchost.correct(15, stub, {"d$": "D:\\"}))
+        ndr_unpack_out(new, rpchost.correct(15, b"", stub, {"d$": "D:\\"}))
         self.assertEqual(
             [(s.name, s.type, s.path) for s in new.out_info_ctr.ctr.array],
             [("data", 0, "C:\\srv"), ("D$", 0x80000000, "D:\\")])
+
+    def test_share_for_a_new_namespace(self):
+        from samba.dcerpc import srvsvc
+        from samba.ndr import ndr_pack_in, ndr_pack_out, ndr_unpack_out
+
+        call = srvsvc.NetShareGetInfo()
+        call.in_server_unc, call.in_share_name = "\\\\host", "Public"
+        call.in_level = 1005
+        question = ndr_pack_in(call)
+        self.assertEqual(rpchost.read_question(question), ("Public", 1005))
+        call.out_info = srvsvc.NetShareInfo1005()
+        call.out_info.dfs_flags = 0x103
+        stub = ndr_pack_out(call)
+        for exists, flags in (True, 0x103), (False, 0x100):
+            new = srvsvc.NetShareGetInfo()
+            new.in_level = 1005
+            ndr_unpack_out(new, rpchost.correct(
+                16, question, stub, {}, lambda name: exists))
+            self.assertEqual(new.out_info.dfs_flags, flags)
 
     def test_drive_shares(self):
         with tempfile.TemporaryDirectory() as folder:
