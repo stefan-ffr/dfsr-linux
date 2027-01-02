@@ -203,3 +203,17 @@ of `dfsnd`. They only differ in the numbers of pointers.
   change within seconds.
 - `Get-DfsnRoot -Path` failed in the lab also for namespaces that only Windows
   serves; `-Domain` and `-ComputerName` work.
+
+## Remote Differential Compression
+
+Observed as a client of Windows Server 2022, with a file of 20 MB:
+
+- Signatures have two levels: hash window 48 and horizon 1024, then 2 and 128.
+  [MS-FRS2] <35> names 256 for the second one.
+- `RdcGetSignatures`, `RdcPushSourceNeeds` and `RdcGetFileData` work as described.
+  After 500 bytes were inserted and one was changed, 44 KB of data and 190 KB of
+  signatures were enough instead of 20 MB.
+- A cut is a hash that is greater than all others *less than* horizon bytes away.
+  [MS-RDC] 3.1.5.1.2 includes those exactly horizon bytes away. Windows never
+  cuts less than horizon bytes before the end. With both rules the signature
+  files of both levels are the same as on Windows, byte by byte.

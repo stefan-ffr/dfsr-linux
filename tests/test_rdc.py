@@ -1,13 +1,14 @@
 import io
 import random
+import struct
 import unittest
 from unittest import mock
 
-from dfsrlinux import rdc
+from dfsrlinux import rdc, xpress
 
 
 def defined(data, window, horizon):
-    """The chunks as [MS-RDC] 3.1.5.1 defines them, byte by byte."""
+    """The chunks as Windows makes them, byte by byte."""
     table, shift = rdc._table().tolist(), rdc._shift(window)
     last, hashes = 0, []
     for i, byte in enumerate(data):
@@ -16,8 +17,8 @@ def defined(data, window, horizon):
         hashes.append(last)
     cuts = [0] if data else []
     for i in range(1, len(data)):
-        near = hashes[max(0, i - horizon):i] + hashes[i + 1:i + horizon + 1]
-        if (i > horizon and max(near) < hashes[i]
+        near = hashes[max(0, i - horizon + 1):i] + hashes[i + 1:i + horizon]
+        if (horizon < i <= len(data) - horizon and max(near) < hashes[i]
                 or i - cuts[-1] == rdc.LONGEST):
             cuts.append(i)
     return cuts
@@ -79,6 +80,28 @@ class Rdc(unittest.TestCase):
             "b4485ec7719b17df2543a2f711ce6eff", "3e752ed7d8f7d7c17fee487b2491a3e0",
             "1ac5c13f71f575ea8f332465baba2cb0", "a74b42809f62ed2aa022592b2bbf222c",
             ))).hex(" "), "2a 38 3a 37 09 0b 3b 01 3e 26 27 29 2a 01 14 39")
+
+
+class Needs(unittest.TestCase):
+    def block(self, content, *fragments):
+        return (struct.pack("<I", len(fragments))
+                + b"".join(struct.pack("<II", *f) for f in fragments)
+                + b"XBLO" + struct.pack("<II", len(content), len(content)) + content)
+
+    def test_blocks(self):
+        self.assertEqual(xpress.expand_needs(b""), b"")
+        self.assertEqual(xpress.expand_needs(
+            b"FRDC" + self.block(b"0123456789", (2, 3), (9, 1))
+            + self.block(b"all")), b"2349all")
+
+    def test_invalid(self):
+        good = b"FRDC" + self.block(b"0123456789", (2, 3))
+        for bad in (b"FRSX" + good[4:], good[:-1], good[:10], good + b"x",
+                    b"FRDC" + self.block(b"0123", (2, 3)),
+                    b"FRDC" + self.block(b"0123", (2, 0)),
+                    b"FRDC" + struct.pack("<I", 1 << 31)):
+            with self.assertRaises(xpress.CompressionError):
+                xpress.expand_needs(bad)
 
 
 if __name__ == "__main__":

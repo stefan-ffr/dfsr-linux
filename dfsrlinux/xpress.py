@@ -160,3 +160,40 @@ def expand(chunks):
             yield block if packed == size else decompress_fast(block, size)
     if buffer or not started:
         raise CompressionError("transfer ends inside a block")
+
+
+def _block(data, offset):
+    """Return (content, offset behind it) of one XPRESS block."""
+    signature, packed, size = struct.unpack_from("<4sII", data, offset)
+    offset += 12
+    if (signature != b"XBLO" or not 0 < packed <= size <= BLOCK_SIZE
+            or len(data) < offset + packed):
+        raise CompressionError("invalid XPRESS block")
+    content = data[offset:offset + packed]
+    return (content if packed == size else decompress_fast(content, size),
+            offset + packed)
+
+
+def expand_needs(data):
+    """The content of one answer of RdcGetFileData ([MS-FRS2] 3.2.4.1.12)."""
+    if not data:
+        return b""
+    if data[:4] != b"FRDC":
+        raise CompressionError("FRDC signature missing")
+    out, offset = [], 4
+    try:
+        while offset < len(data):
+            count, = struct.unpack_from("<I", data, offset)
+            offset += 4
+            if count > 128:
+                raise CompressionError("too many fragments")
+            parts = [struct.unpack_from("<II", data, offset + 8 * i)
+                     for i in range(count)]
+            content, offset = _block(data, offset + 8 * count)
+            for start, size in parts or [(0, len(content))]:
+                if not size or start + size > len(content):
+                    raise CompressionError("fragment outside of the block")
+                out.append(content[start:start + size])
+    except struct.error as e:
+        raise CompressionError("answer too short") from e
+    return b"".join(out)

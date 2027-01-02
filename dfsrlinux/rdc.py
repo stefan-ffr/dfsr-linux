@@ -84,15 +84,18 @@ class _Hashes:
 
 
 def _maxima(hashes, first, last, horizon):
-    """Positions in first..last-1 that are greater than all others within the
-    horizon. All of these others have to be in hashes, except at the end."""
+    """Positions in first..last-1 that are greater than all others less than
+    horizon away. All of these others have to be in hashes.
+
+    According to [MS-RDC] 3.1.5.1.2 the one exactly horizon away counts as well,
+    and there can be cuts close to the end. Windows Server 2022 differs."""
     found = []
     for start in range(first, last, horizon):  # at most one in each part
         part = hashes[start:min(start + horizon, last)]
         place = start + int(part.argmax())
         top = hashes[place]
-        before = hashes[max(0, place - horizon):place]
-        after = hashes[place + 1:place + 1 + horizon]
+        before = hashes[max(0, place - horizon + 1):place]
+        after = hashes[place + 1:place + horizon]
         if ((not before.size or before.max() < top)
                 and (not after.size or after.max() < top)):
             found.append(place)
@@ -128,7 +131,7 @@ def chunks(read, window, horizon):
         if more:
             data += bytes(more)
             known = numpy.concatenate((known, hashes.update(bytes(more))))
-        last = base + len(data) - (0 if end else horizon)
+        last = base + len(data) - horizon + 1
         if checked < last:
             for place in _maxima(known, checked - base, last - base, horizon):
                 yield from cut(base + place)

@@ -24,6 +24,9 @@ OP_REQUEST_UPDATES = 3
 OP_REQUEST_VERSION_VECTOR = 4
 OP_ASYNC_POLL = 5
 OP_RAW_GET_FILE_DATA = 8
+OP_RDC_GET_SIGNATURES = 9
+OP_RDC_PUSH_SOURCE_NEEDS = 10
+OP_RDC_GET_FILE_DATA = 11
 OP_RDC_CLOSE = 12
 OP_INITIALIZE_FILE_TRANSFER = 13
 
@@ -35,6 +38,9 @@ SERVER_DEFAULT, STAGING_REQUIRED, RESTAGING_REQUIRED = 0, 1, 2
 
 MAX_CREDITS = 256
 MAX_BUFFER = 262144
+MAX_NEED = 65536       # bytes in a need, or of signatures in one answer
+MAX_NEEDS = 20         # that wait at the server
+RDC_FILTERMAX = 1
 NAME_LENGTH = 261
 NO_CONTEXT = b"\0" * 20
 
@@ -345,36 +351,83 @@ class FrsTransport:
     def initialize_file_transfer(self, connection, update,
                                  staging=SERVER_DEFAULT, size=MAX_BUFFER):
         """Return (current Update, context, first data, end of file)."""
+        current, context, _, data, end = self._initialize(
+            connection, update, False, staging, size)
+        return current, context, data, end
+
+    def initialize_rdc(self, connection, update, size=MAX_BUFFER):
+        """Return (current Update, context, [(window, horizon)] of each level of
+        signatures, first data, end of file). Without levels it is a transfer of
+        the whole file."""
+        return self._initialize(connection, update, True, SERVER_DEFAULT, size)
+
+    def _initialize(self, connection, update, rdc, staging, size):
         w = ndr.Writer().guid(connection)
         update.write(w)
-        w.u32(0).u16(staging).u32(size)
+        w.u32(rdc).u16(staging).u32(size)
         r = self._call("InitializeFileTransferAsync",
                        OP_INITIALIZE_FILE_TRANSFER, w)
         current = Update.read(r)
         r.u16()  # staging policy
         r.align(4)
         context = r.bytes(20)
-        if r.u32():
-            self._skip_rdc_info(r)
+        levels = self._rdc_info(r) if r.u32() else []
         data, end = self._buffer(r, size)
-        return current, context, data, end
+        return current, context, levels, data, end
 
     @staticmethod
-    def _skip_rdc_info(r):
-        levels = r.u32()
+    def _rdc_info(r):
+        count = r.u32()
         r.u64(), r.u64(), r.u16(), r.u16()
-        if r.u8() != levels or levels > 8:
+        if r.u8() != count or count > 8:
             raise ndr.NdrError("invalid RDC levels")
         r.u16()
-        for _ in range(levels):
+        levels = []
+        for _ in range(count):
             r.u16()
             algorithm = r.u16()
             if algorithm == 0:
                 r.u16(), r.bytes(64)
-            elif algorithm in (1, 2):
-                r.u16(), r.u16()
+            elif algorithm in (RDC_FILTERMAX, 2):
+                horizon, window = r.u16(), r.u16()
             else:
                 raise ndr.NdrError("unknown RDC algorithm")
+            if algorithm == RDC_FILTERMAX:
+                if not (128 <= horizon <= 16384 and 2 <= window <= 96):
+                    raise ndr.NdrError("invalid RDC parameters")
+                levels.append((window, horizon))
+        return levels if len(levels) == count else []
+
+    def rdc_signatures(self, context, level, offset, size=MAX_NEED):
+        """A part of the signature file of this level; the first one is 1."""
+        r = self._call("RdcGetSignatures", OP_RDC_GET_SIGNATURES,
+                       ndr.Writer().bytes(context).u8(level).u64(offset).u32(size))
+        return self._sized(r, size)
+
+    def rdc_push_needs(self, context, needs):
+        """needs: [(offset, size)] in the uncompressed transfer."""
+        w = ndr.Writer().bytes(context).u32(len(needs)).align(8)
+        for offset, size in needs:
+            w.u64(offset).u64(size)
+        self._call("RdcPushSourceNeeds", OP_RDC_PUSH_SOURCE_NEEDS,
+                   w.u32(len(needs)))
+
+    def rdc_get_data(self, context, size=MAX_BUFFER):
+        """Compressed, see xpress.expand_needs()."""
+        return self._sized(self._call(
+            "RdcGetFileData", OP_RDC_GET_FILE_DATA,
+            ndr.Writer().bytes(context).u32(size)), size)
+
+    @staticmethod
+    def _sized(r, size):
+        if r.u32() != size:
+            raise ndr.NdrError("invalid array bounds")
+        data = r.bytes(r.varying(size))
+        count = r.u32()
+        r.finish()
+        if count != len(data):
+            raise ndr.NdrError("contradictory answer")
+        return data
 
     @staticmethod
     def _buffer(r, size):
