@@ -20,6 +20,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -357,7 +358,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(content)
 
+    def _refuse(self):
+        """What follows may be a body, and must not pass for another request."""
+        self.close_connection = True
+        self._send(400, {"error": "request"}, headers=[("Connection", "close")])
+
     def do_GET(self):
+        if "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+            return self._refuse()
         name = urlsplit(self.path).path.lstrip("/") or "index.html"
         if name not in TYPES:
             return self._send(404, {"error": "request"})
@@ -386,21 +394,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         # Only the page itself can set this header and this type.
         origin = urlsplit(self.headers.get("Origin", ""))
-        length = self.headers.get("Content-Length", "")
+        lengths = self.headers.get_all("Content-Length", [])
+        length = lengths[0] if len(lengths) == 1 else ""
         if (origin.scheme != "https" or not origin.netloc
                 or origin.netloc.lower() != self.headers.get("Host", "").lower()
                 or self.headers.get_content_type() != "application/json"
                 or self.headers.get("X-Requested-With") != "dfsr-web"
-                or not length.isdecimal() or int(length) > MOST):
-            self.close_connection = True
-            return self._send(400, {"error": "request"})
+                or "Transfer-Encoding" in self.headers
+                or not re.fullmatch("[0-9]{1,9}", length) or int(length) > MOST):
+            return self._refuse()
         try:
             body = json.loads(self.rfile.read(int(length)))
             if not isinstance(body, dict):
                 raise ValueError
         except (ValueError, RecursionError):
-            self.close_connection = True
-            return self._send(400, {"error": "request"})
+            return self._refuse()
         application = self.server.application
         if self.path == "/api/login":
             user, password = body.get("user"), body.get("password")

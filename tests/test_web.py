@@ -117,6 +117,28 @@ class Web(Base):
                                        cookie=cookie, **headers)
             self.assertEqual((code, found), (400, {"error": "request"}), headers)
 
+    def test_hidden_second_request(self):
+        """A proxy and this server must agree on where a request ends."""
+        import socket
+
+        second = b"GET /icon.svg HTTP/1.1\r\nHost: x\r\n\r\n"
+        post = (b"POST /api/login HTTP/1.1\r\nHost: x\r\nOrigin: https://x\r\n"
+                b"Content-Type: application/json\r\nX-Requested-With: dfsr-web\r\n")
+        size = b"Content-Length: %d\r\n" % len(second)
+        for first in (b"GET / HTTP/1.1\r\nHost: x\r\n" + size,
+                      b"HEAD / HTTP/1.1\r\nHost: x\r\n" + size,
+                      b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n",
+                      post + b"Content-Length: 0\r\n" + size,
+                      post + size + b"Transfer-Encoding: chunked\r\n"):
+            with socket.create_connection(("::1", self.server.server_port), 5) as s:
+                s.sendall(first + b"\r\n" + second)
+                found = b""
+                with contextlib.suppress(ConnectionResetError):
+                    while data := s.recv(65536):
+                        found += data
+            self.assertEqual(found.count(b"HTTP/1.1 "), 1, first)
+            self.assertIn(b" 400 ", found)
+
     def test_invalid_requests(self):
         _, _, cookie = self.login()
         for body in ("", "{", "[]", "1", '{"command": 1}', "[" * 50000,
