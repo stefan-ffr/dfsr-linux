@@ -199,6 +199,10 @@ def same(first, second):
     return first == second
 
 
+def _version(update):
+    return update.gvsn_db, update.gvsn_version
+
+
 def _position(update):
     """The columns origin, number, present."""
     return (update.gvsn_db.bytes_le.hex(), "%016x" % update.gvsn_version,
@@ -224,6 +228,7 @@ class State:
 
     def __init__(self, path):
         self.path = path
+        self.settle_first = lambda: None  # set by Receiver
         # Receiver.lock serializes access from different threads.
         self._db = sqlite3.connect(path, isolation_level=None,
                                    check_same_thread=False)
@@ -445,6 +450,9 @@ class State:
         The versions that are replaced go into the vector at once, although the
         run that has brought them may not be complete: a partner keeps an object
         if it is deleted by somebody who does not know its last version."""
+        # With a version of our own, recover() would not recognize an object that
+        # a power failure has damaged, and partners would receive the damage.
+        self.settle_first()
         vector, replaced = self.vector, []
         for update, _, _ in changes:
             old = self.get(update.uid)
@@ -660,7 +668,7 @@ class Receiver:
         self._connection = None        # with this partner
         self._unsynced = set()         # directories with new names
         self._coming = []              # new objects, the next one is the last
-        self._announced = set()        # some of them, see State.announce()
+        self._announced = {}           # {uid: version} of some, see State.announce()
         self._pending = set()          # those that are here, see _settle()
         self._settle_at = 0            # time
         state.bind(folder, self.root)
@@ -682,6 +690,7 @@ class Receiver:
             log.warning("after a power failure, %d objects are fetched again",
                         count)
         self._settle()
+        state.settle_first = lambda: self._pending and self._settle()
 
     def close(self):
         os.close(self._staging_fd)
@@ -1133,7 +1142,7 @@ class Receiver:
                     os.fsync(parent)
                     return False
                 os.rename(new, staged, src_dir_fd=staging, dst_dir_fd=staging)
-            if old is None and update.uid not in self._announced:
+            if old is None and self._announced.get(update.uid) != _version(update):
                 self._announce(update)
             if self._exists(update.name, parent):
                 self._keep_foreign(update.name, parent)
@@ -1252,7 +1261,7 @@ class Receiver:
             if coming.uid != update.uid and coming.uid not in self._announced:
                 batch.append(coming)
         self.state.announce(batch)
-        self._announced.update(u.uid for u in batch)
+        self._announced.update((u.uid, _version(u)) for u in batch)
 
     def _settle(self):
         """Make everything durable that was received for the first time. Doing
@@ -1261,7 +1270,8 @@ class Receiver:
         started = time.monotonic()
         sync_file_system(self._root_fd)
         self.state.settle(self._pending if self._announced else None)
-        self._announced -= self._pending
+        for uid in self._pending:
+            self._announced.pop(uid, None)
         self._pending.clear()
         self._unsynced.clear()
         self._settle_interval = max(SETTLE_INTERVAL,

@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
 from .nsadmin import printable
@@ -163,7 +165,9 @@ class Failures:
     def __init__(self):
         self._lock, self._times = threading.Lock(), {}
 
-    def blocked(self, *keys):
+    def begin(self, limits):
+        """limits: {key: number}. Count an attempt before its result is known, so
+        that parallel ones do not help. Return False if there were too many."""
         now = time.monotonic()
         with self._lock:
             for key, times in list(self._times.items()):
@@ -172,16 +176,38 @@ class Failures:
                     self._times[key] = left
                 else:
                     del self._times[key]
-            return any(len(self._times.get(k, ())) >= most for k, most in keys)
+            if any(len(self._times.get(k, ())) >= most
+                   for k, most in limits.items()):
+                return False
+            for key in limits:
+                self._times.setdefault(key, []).append(now)
+            return True
 
-    def add(self, *keys):
+    def undo(self, limits):
+        """This attempt was not a wrong password."""
         with self._lock:
-            for key in keys:
-                self._times.setdefault(key, []).append(time.monotonic())
+            for key in limits:
+                if self._times.get(key):
+                    self._times[key].pop()
 
     def forget(self, key):
+        """The right password is known."""
         with self._lock:
             self._times.pop(key, None)
+
+
+def limits(user, address):
+    """AD takes names with and without accents for the same account."""
+    name = user.strip().rpartition("\\")[2].partition("@")[0]
+    name = "".join(c for c in unicodedata.normalize("NFKD", name)
+                   if not unicodedata.combining(c)).casefold()
+    found = {("account", name[:100]): FAILURES}
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if not ip.is_loopback:  # that is a proxy, for everybody
+        network = ipaddress.ip_network((ip, 64 if ip.version == 6 else 32), False)
+        found["address", str(network)] = 4 * FAILURES
+    return found
 
 
 class Application:
@@ -222,19 +248,15 @@ class Application:
     def login(self, user, password, address):
         """(Session or None, answer)"""
         self.clean()
-        account = ("account", user.strip().rpartition("\\")[2].partition("@")[0]
-                   .lower()[:100])
-        keys = (account, FAILURES), (("address", address), 4 * FAILURES)
-        if self.failures.blocked(*keys):
-            return None, {"error": "wait"}
+        counted = limits(user, address)
         with self._lock:
             if len(self._sessions) >= SESSIONS:
                 return None, {"error": "full"}
         if not self._starting.acquire(timeout=10):
             return None, {"error": "full"}
         try:
-            # Counted before, so that parallel attempts do not help.
-            self.failures.add(*(k for k, _ in keys))
+            if not self.failures.begin(counted):
+                return None, {"error": "wait"}
             process = subprocess.Popen(
                 self._worker, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             found = ask(process, {"user": user, "password": password,
@@ -248,10 +270,11 @@ class Application:
             log.warning("login of %s from %s: %s", printable(user)[:100], address,
                         found.get("text") or found["error"])
             if found["error"] != "login":  # the password was not the problem
-                self.failures.forget(account)
+                self.failures.undo(counted)
             return None, {"error": found["error"]} if found["error"] == "login" \
                 else found
-        self.failures.forget(account)
+        self.failures.undo(counted)
+        self.failures.forget(next(iter(counted)))
         session.user = found["result"]["user"]
         log.info("login of %s from %s", session.user, address)
         with self._lock:

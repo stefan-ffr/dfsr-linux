@@ -344,6 +344,9 @@ def answer(function, *args):
 
 
 def login(request, ccache):
+    """This process has no key to prove the KDC with. A false one could let
+    somebody in who then sees status.json, but no real server accepts its
+    tickets."""
     controllers = DomainControllers(request.get("dc"), writing=True)
     from .directory import load_smb_conf
 

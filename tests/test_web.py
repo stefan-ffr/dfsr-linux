@@ -150,7 +150,26 @@ class Web(Base):
             for _ in range(web.FAILURES - 1):
                 self.login(password="wrong")
             self.assertEqual(self.login()[0], 200)
-            self.application.failures.forget(("address", "::1"))
+
+    def test_limits_cannot_be_avoided(self):
+        name = ("account", "admin")
+        for user in "admin", "ADMIN ", "X\\Ädmin", "\uff41dmin@other.test":
+            self.assertEqual(web.limits(user, "::1"), {name: web.FAILURES})
+        for first, second in (("2001:db8::1", "2001:db8::2:3:4:5"),
+                              ("192.0.2.1", "::ffff:192.0.2.1")):
+            self.assertEqual(web.limits("a", first), web.limits("a", second))
+            self.assertEqual(len(web.limits("a", first)), 2)
+        # An error for another reason does not reset the count.
+        for _ in range(web.FAILURES - 1):
+            self.login(password="wrong")
+        self.login(password="broken")
+        self.login(password="wrong")
+        self.assertEqual(self.login()[1]["error"], "wait")
+
+    def test_parallel_attempts(self):
+        failures = web.Failures()
+        self.assertEqual([failures.begin({"a": 2}) for _ in range(3)],
+                         [True, True, False])
 
     def test_end_of_a_session_process(self):
         self.assertEqual(self.login(password="broken")[1]["error"], "internal")

@@ -708,7 +708,7 @@ class TwoWay(unittest.TestCase):
                 self.a.write(name, name.encode() * 9)
             else:
                 os.mkdir(self.a.path(name))
-        for name in "gone", "short", "unknown", "changed":
+        for name in "gone", "short", "unknown":
             self.a.write(name, name.encode() * 9)
         self.a.scanner.scan()
         tree = self.a.tree()
@@ -718,9 +718,6 @@ class TwoWay(unittest.TestCase):
                 self.assertRaises(OSError):
             self.b.fetch_from(self.a)
         self.assertEqual(self.b.tree(), tree)
-        self.b.write("changed", b"by a user")
-        os.utime(self.b.path("changed"), (5, 5))
-        self.b.scanner.scan()
         os.unlink(self.b.path("gone"))
         shutil.rmtree(self.b.path("lost"))
         self.b.write("short", b"")
@@ -735,8 +732,46 @@ class TwoWay(unittest.TestCase):
         self.b.scanner.scan()
         self.assertFalse(self.a.fetch_from(self.b).failed)
         self.assertFalse(self.b.fetch_from(self.a).failed)
-        tree["changed"] = b"by a user"
         self.assertEqual(self.sync(), tree)
+
+    def arriving(self):
+        return self.b.state._db.execute("SELECT * FROM arriving").fetchall()
+
+    def test_local_version_of_a_file_that_just_arrived(self):
+        """It has to be on disk before it gets a version of our own."""
+        self.a.write("file", b"content")
+        self.a.scanner.scan()
+        stop = mock.Mock(side_effect=OSError("power failure"))
+        with mock.patch.object(receiver, "sync_file_system", stop):
+            with self.assertRaises(OSError):
+                self.b.fetch_from(self.a)
+            self.assertEqual(len(self.arriving()), 1)
+            os.rename(self.b.path("file"), self.b.path("new name"))
+            version = self.b.state.version
+            with self.assertRaises(OSError):
+                self.b.scanner.scan()
+            self.assertEqual(self.b.state.version, version)
+        self.b.scanner.scan()
+        self.assertEqual(self.arriving(), [])
+        self.assertEqual(self.sync(), {"new name": b"content"})
+
+    def test_changed_after_it_was_announced(self):
+        self.a.write("file", b"old")
+        self.a.scanner.scan()
+        target = self.b.receiver
+        announce, announced = self.b.state.announce, []
+
+        def record(updates):
+            announced.append([u.gvsn_version for u in updates])
+            announce(updates)
+
+        with mock.patch.object(self.b.state, "announce", record):
+            uid, found = next((u, r) for u, r in self.a.state.objects()
+                              if r.name == "file")
+            update = receiver.unpack(found.raw)
+            target._announced[uid] = update.gvsn_db, update.gvsn_version - 1
+            self.b.fetch_from(self.a)
+        self.assertEqual(announced, [[update.gvsn_version]])
 
     def test_killed_during_the_first_copy(self):
         self.a.write("file", b"content")
