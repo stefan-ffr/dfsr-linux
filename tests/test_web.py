@@ -155,7 +155,8 @@ class Web(Base):
 
     def test_limits_cannot_be_avoided(self):
         name = ("account", "admin")
-        for user in "admin", "ADMIN ", "X\\Ädmin", "\uff41dmin@other.test":
+        for user in "admin", "ADMIN ", "X\\Ädmin", "\uff41dmin@other.test", \
+                "a\u0111m\u0268n":
             self.assertEqual(next(iter(web.limits(user, "::1").items())),
                              (name, web.FAILURES))
         for first, second in (("2001:db8::1", "2001:db8::2:3:4:5"),
@@ -179,6 +180,18 @@ class Web(Base):
                 attempt("user%s%d" % (proxy, i), "192.0.2.9, 192.0.2.1")
             self.assertEqual(attempt("other", "192.0.2.1, 192.0.2.2"), expected)
         self.assertEqual(attempt("other", "192.0.2.1"), "wait")
+
+    def test_which_address_a_proxy_tells(self):
+        import email.message
+
+        headers = email.message.Message()
+        for value in "192.0.2.1", "192.0.2.2, 192.0.2.3":
+            headers["X-Forwarded-For"] = value
+        for peer, expected in (("::1", "192.0.2.3"), ("::ffff:127.0.0.1", "192.0.2.3"),
+                               ("192.0.2.9", "192.0.2.9")):
+            handler = mock.Mock(client_address=(peer, 1), headers=headers)
+            handler.server.proxy = True
+            self.assertEqual(web.Handler._client(handler), expected)
 
     def test_parallel_attempts(self):
         failures = web.Failures()

@@ -201,14 +201,24 @@ class Failures:
             self._times.pop(key, None)
 
 
+# Letters without a decomposition that are sorted like others
+STROKES = str.maketrans("\u00f8\u0111\u00f0\u0142\u0127\u0167\u0131\u0180\u0268\u01b6",
+                        "oddlhtibiz")
+
+
+def _ip(address):
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
 def limits(user, address):
     """AD takes names with and without accents for the same account."""
     name = user.strip().rpartition("\\")[2].partition("@")[0]
     name = "".join(c for c in unicodedata.normalize("NFKD", name)
                    if unicodedata.category(c)[0] != "M").casefold()
+    name = name.translate(STROKES)
     found = {("account", name[:100]): FAILURES}
-    ip = ipaddress.ip_address(address.partition("%")[0])
-    ip = getattr(ip, "ipv4_mapped", None) or ip
+    ip = _ip(address)
     network = ipaddress.ip_network((ip, 64 if ip.version == 6 else 32), False)
     found["address", str(network)] = 4 * FAILURES
     return found
@@ -359,11 +369,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _client(self):
         """The proxy on this host is the only one that can tell another address."""
         address = self.client_address[0]
-        if self.server.proxy and ipaddress.ip_address(
-                address.partition("%")[0]).is_loopback:
-            last = self.headers.get("X-Forwarded-For", "").rpartition(",")[2]
+        if self.server.proxy and _ip(address).is_loopback:
+            # Earlier entries and earlier lines come from the client.
+            last = ",".join(self.headers.get_all("X-Forwarded-For", []))
             with contextlib.suppress(ValueError):
-                return str(ipaddress.ip_address(last.strip()))
+                return str(_ip(last.rpartition(",")[2].strip()))
         return address
 
     def _token(self):
