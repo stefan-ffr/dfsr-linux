@@ -1,0 +1,41 @@
+[Unit]
+Description=Web interface for DFS namespaces and DFS Replication
+Documentation=https://github.com/stefan-ffr/dfsr-linux
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/dfsr-linux/web.conf
+
+[Service]
+ExecStart=/usr/sbin/dfsr-web
+# It has no rights of its own, everybody logs in with an own account
+User=dfsr-web
+StateDirectory=dfsr-web
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+# Tickets of those who are logged in
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+MemoryMax=1G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

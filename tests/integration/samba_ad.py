@@ -19,7 +19,7 @@ from samba.credentials import Credentials
 from samba.param import LoadParm
 from samba.samdb import SamDB
 
-from dfsrlinux import adconfig, admin, dcerpc, dfsnd, directory, frstrans, probe, rpcserver
+from dfsrlinux import adconfig, admin, dcerpc, dfsnd, directory, frstrans, probe, rpcserver, web
 from dfsrlinux.directory import (
     Directory, DirectoryError, DomainControllers, credentials, ticket_cache)
 from dfsrlinux.namespaces import read_namespace
@@ -274,6 +274,126 @@ class SambaAD(unittest.TestCase):
         self.assertEqual(self.count("(msDFSR-RootPath=*)"), 0)
         self.run_admin("remove-group", name, "--yes")
         self.assertEqual(self.count(everything), before)
+
+    def worker(self, user, password, allowed=("Domain Admins",)):
+        """(answer to the login, function for requests)"""
+        process = subprocess.Popen(
+            [sys.executable, "-m", "dfsrlinux.webworker"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, env={**os.environ, "SMB_CONF_PATH": SMB_CONF})
+
+        def end():
+            process.stdin.close()
+            process.stdout.close()
+            process.wait(10)
+        self.addCleanup(end)
+
+        def ask(command, **arguments):
+            found = web.ask(process, {"command": command, "arguments": arguments})
+            self.assertNotIn("error", found, command)
+            return found["result"]
+        return web.ask(process, {"user": user, "password": password, "dc": [DC],
+                                 "allowed": list(allowed)}), ask
+
+    def test_web_login(self):
+        lp = LoadParm()
+        lp.load(SMB_CONF)
+        sam = SamDB(url=lp.samdb_url(), session_info=system_session(), lp=lp)
+        for name in ("visitor", "helper"):
+            sam.newuser(name, PASSWORD)
+        sam.newgroup("inner")
+        sam.newgroup("dfs managers")
+        sam.add_remove_group_members("inner", ["helper"])
+        sam.add_remove_group_members("dfs managers", ["inner"])
+        for user, password, allowed, expected in (
+                ("administrator", PASSWORD, ["Domain Admins"], None),
+                ("DFSRLAB\\Administrator", PASSWORD, ["Domain Admins"], None),
+                ("helper@dfsrlab.test", PASSWORD, ["x", "DFS managers"], None),
+                ("visitor", PASSWORD, ["Domain Admins", "dfs managers"], "group"),
+                ("administrator", "wrong", ["Domain Admins"], "login"),
+                ("nobody", PASSWORD, ["Domain Admins"], "login"),
+                ("administrator@other.test", PASSWORD, ["Domain Admins"], "realm")):
+            found, _ = self.worker(user, password, allowed)
+            self.assertEqual(found.get("error"), expected, (user, found))
+
+        # Allowed to log in here, but AD does not let this account write.
+        found, _ = self.worker("helper", PASSWORD, ["dfs managers"])
+        self.assertEqual(found["result"]["user"], "helper")
+        with self.assertRaises(AssertionError):
+            self.worker("helper", PASSWORD, ["dfs managers"])[1](
+                "create-group", group="forbidden", folders=["a"],
+                members=[{"host": "fs1"}, {"host": "deb1"}])
+        self.assertEqual(self.count("(name=forbidden)"), 0)
+
+    def test_web(self):
+        before = self.count("(objectClass=*)")
+        _, ask = self.worker("Administrator", PASSWORD)
+        self.assertLessEqual({"FS1", "DEB1", "DC1"},
+                             {c["name"].upper() for c in ask("computers")})
+
+        def group():
+            return next((g for g in ask("groups") if g["name"] == "Büro, 1"), None)
+
+        def folder(host, name):
+            member = next(m for m in group()["members"] if m["name"] == host)
+            return next(f for f in member["folders"] if f["folder"] == name)
+
+        ask("create-group", group="Büro, 1", folders=["one", "two"], members=[
+            {"host": "fs1", "paths": {"one": "D:\\one", "two": ""}},
+            {"host": "deb1"}], primary="fs1")
+        found = group()
+        self.assertEqual([f["name"] for f in found["folders"]], ["one", "two"])
+        self.assertEqual(sorted((c["receiver"], c["sender"], c["enabled"])
+                                for c in found["connections"]),
+                         [("deb1", "fs1", True), ("fs1", "deb1", True)])
+        self.assertEqual(folder("fs1", "one")["path"], "D:\\one")
+        self.assertTrue(folder("fs1", "one")["primary"])
+        self.assertFalse(folder("deb1", "one")["primary"])
+
+        ask("set-read-only", group="Büro, 1", host="deb1", folder="one",
+            read_only=True)
+        ask("set-enabled", group="Büro, 1", host="deb1", folder="two",
+            enabled=False)
+        self.assertTrue(folder("deb1", "one")["readOnly"])
+        self.assertFalse(folder("deb1", "two")["enabled"])
+        ask("set-filter", group="Büro, 1", name="one", files="*.x", directories="")
+        self.assertEqual(group()["folders"][0]["files"], "*.x")
+        one_way = dict(group="Büro, 1", receiver="fs1", sender="deb1")
+        ask("set-connection", **one_way, enabled=False)
+        self.assertEqual([c["enabled"] for c in group()["connections"]
+                          if c["receiver"] == "fs1"], [False])
+        ask("disconnect", **one_way)
+        self.assertEqual(len(group()["connections"]), 1)
+        ask("connect", group="Büro, 1", hosts=["fs1", "deb1"])
+        ask("remove-member", group="Büro, 1", host="deb1")
+        self.assertEqual(len(group()["members"]), 1)
+        ask("add-member", group="Büro, 1", host="deb1", paths={"one": "D:\\x"})
+        self.assertEqual(len(group()["connections"]), 2)
+        self.assertEqual(folder("deb1", "one")["path"], "D:\\x")
+        ask("remove-folder", group="Büro, 1", folder="two")
+        self.assertEqual([len(m["folders"]) for m in group()["members"]], [1, 1])
+        ask("remove-group", group="Büro, 1")
+        self.assertIsNone(group())
+
+        found = {n["name"]: n for n in ask("namespaces")}
+        self.assertEqual(len(found["new"]["folders"]), LINKS)
+        self.assertTrue(found["old"]["old"])
+        ask("set-namespace", name="new", folder="dir1\\link1", comment="text",
+            ttl=60, online=False)
+        target = dict(name="new", folder="dir1\\link1", target="\\\\fs2\\b")
+        ask("add-namespace-folder", **target)
+        ask("set-target", **target, online=False)
+        link = next(f for n in ask("namespaces") if n["name"] == "new"
+                    for f in n["folders"] if f["folder"] == "dir1\\link1")
+        self.assertEqual((link["comment"], link["ttl"], link["online"]),
+                         ("text", 60, False))
+        self.assertEqual({(t["path"], t["online"]) for t in link["targets"]},
+                         {("\\\\fs1\\share1", True), ("\\\\fs2\\b", False)})
+        ask("remove-namespace-folder", **target)
+        ask("set-namespace", name="new", folder="dir1\\link1", comment="",
+            online=True)
+        # The containers of local settings stay, as with the Windows tools.
+        left = self.count("(objectClass=msDFSR-LocalSettings)")
+        self.assertLessEqual(self.count("(objectClass=*)") - before, left)
 
     def test_admin_leaves_sysvol_alone(self):
         # Samba creates this group when it provisions the domain.

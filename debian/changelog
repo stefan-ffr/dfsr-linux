@@ -14,5 +14,9 @@ dfsr-linux (0.1.0~b1) unstable; urgency=medium
   * As on Windows, a file that was changed on one server and deleted on another
     one stays, together with its directories.
   * Read-only members; dfsr-admin set-read-only changes them.
+  * dfsr-web manages namespaces and replication in the browser.
+  * The first copy is about twice as fast, and survives a power failure.
+  * Files that were filtered are replicated again without the filter.
+  * Changes on Btrfs are found at once.
 
  -- dfsr-linux <stefan-ffr@users.noreply.github.com>  Fri, 01 Jan 2027 18:00:00 +0100

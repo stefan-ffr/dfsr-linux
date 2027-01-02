@@ -1,0 +1,14 @@
+; dfsr-web: manage DFS in the browser. Copy to /etc/dfsr-linux/web.conf, then
+; systemctl start dfsr-web
+
+[web]
+; Who may log in: members of these groups, also through other groups. What they
+; can change is decided by Active Directory.
+; allow = Domain Admins
+; port = 8447
+; listen = ::                     ; also IPv4; 127.0.0.1 behind a proxy
+; PEM files that the user dfsr-web can read. Without them, the service creates
+; a certificate of its own and logs its fingerprint.
+; certificate = /etc/dfsr-linux/web.crt
+; key = /etc/dfsr-linux/web.key
+; dc = dc1.example.test            ; instead of those from DNS

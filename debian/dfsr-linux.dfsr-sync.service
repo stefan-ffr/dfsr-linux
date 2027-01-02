@@ -11,6 +11,8 @@ ExecStart=/usr/sbin/dfsr-sync
 ExecReload=/bin/kill -HUP $MAINPID
 StateDirectory=dfsr-linux
 StateDirectoryMode=0700
+# Its state for dfsr-web
+RuntimeDirectory=dfsr-linux
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=60

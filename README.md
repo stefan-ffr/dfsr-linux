@@ -15,8 +15,9 @@ This is an independent implementation from Microsoft's open specifications
 ([MS-FRS2], [MS-RDC], [MS-DFSNM], [MS-DFSC], [MS-BKUP], [MS-XCA]). It is not
 affiliated with Microsoft or the Samba team.
 
-> **Status: early development.** Replication in both directions with Windows
-> Server 2022 works in the lab, including simple conflicts. Do not use it in production.
+> **Status: beta.** Replication in both directions with Windows Server 2022, and
+> between Samba servers alone, works in the lab. Try it with data that you have a
+> backup of, and read the [known limits](#known-limits) first.
 
 ## What exists
 
@@ -27,8 +28,9 @@ affiliated with Microsoft or the Samba team.
 | `dfsnd` | Publishes namespaces from AD as `msdfs:` links in a Samba share | reads both storage formats from Windows and Samba AD; Windows Server 2022 as client works, one deviation is open. On a member server the Windows cmdlets and `dfsutil` create, change and remove namespaces, folders and targets |
 | `dfsrlinux/dcerpc.py` | DCE/RPC with Kerberos encryption and header signing | against Windows Server 2022 and Samba |
 | `dfsr-sync` | Replicates in both directions: finds local changes, offers them to the partners, receives theirs, resolves conflicts | with two Windows Server 2022 in a full mesh: create, change, rename, move, delete, conflicts on all three servers, also while the service is killed repeatedly |
-| `dfsr-admin` | Creates and removes replication groups, folders, members and connections in AD without Windows tools | against Samba AD; not yet used for a group with Windows members |
+| `dfsr-admin` | Creates and removes replication groups, folders, members and connections in AD without Windows tools | against Samba AD and a Windows domain |
 | `dfsn-admin` | Creates and changes namespaces in AD without Windows tools | in a Samba AD with two Linux servers |
+| `dfsr-web` | The same in the browser, with an own account of the domain; shows what the replication of this server is doing | against a Windows domain and Samba AD |
 | `lab/` | Scripts for a Windows test lab (German) | on Windows Server 2022 |
 
 What Samba itself is missing: [docs/samba-findings.md](docs/samba-findings.md).
@@ -47,7 +49,8 @@ What was observed on Windows: [docs/windows-findings.md](docs/windows-findings.m
 
 ## Usage
 
-On Debian 13, build the package and install it (not tested on other versions):
+On Debian 13, install the package from the
+[releases](https://github.com/stefan-ffr/dfsr-linux/releases), or build it:
 
 ```sh
 sudo apt install build-essential debhelper dh-python
@@ -302,6 +305,57 @@ servers of a namespace tell each other about changes.
 - `Get-Service`, `sc` and the Services console show and control `dfsr-sync` as
   *DFSR* and `dfsnd` as *Dfs*, for local administrators of the server. The services
   that Samba lists otherwise (Spooler, Netlogon and others) are not shown.
+
+### In the browser
+
+`dfsr-web` manages namespaces and replication groups, in English and German:
+
+![Members of a replication group](docs/web.png)
+
+```sh
+cp /usr/share/doc/dfsr-linux/examples/web.conf.example /etc/dfsr-linux/web.conf
+systemctl start dfsr-web
+journalctl -u dfsr-web       # shows the address and the fingerprint
+```
+
+It answers on `https://<this host>:8447/`. One server of the domain is enough, it
+does not have to replicate anything itself. Until you give it a certificate in
+`web.conf`, it uses one of its own and the browser warns; compare the fingerprint.
+
+Everybody logs in with an own account. By default only domain administrators may;
+`allow` names other groups, for example one to which a namespace was delegated.
+AD decides what an account can change. The service runs without any rights, as the
+user `dfsr-web`: the password gets a Kerberos ticket and is not stored, and the
+ticket is deleted at the end of the session, after 30 minutes without use, or after
+nine hours. Every change is in the system log with the account.
+
+*This server* shows the state of each partner. Other servers are not asked; run
+`dfsr-web` there, too, if you want to see theirs.
+
+## File systems
+
+| File system | |
+|---|---|
+| ext4, XFS, Btrfs, ZFS (`xattr=sa`, `acltype=posix`) | works, the tests run on each of them |
+| NFS, SMB, FUSE and others | not supported: extended attributes and reliable change times are needed |
+
+A replicated folder must be on one file system, including its `.dfsr-staging`.
+Nested mounts and Btrfs subvolumes in it are skipped with a warning.
+
+## Known limits
+
+- Local changes are found by searching the folder every few seconds, not at once.
+- Files are always transferred completely; there is no Remote Differential
+  Compression yet. Over slow lines that matters for large files that change often.
+- The Samba share needs `oplocks = no`, see above. That makes some programs slower.
+- Changes in a read-only folder are reverted after the next search, not prevented.
+- Schedules and bandwidth limits that were set on Windows are ignored.
+- Permissions of the root directory of SYSVOL are not replicated.
+- A Windows domain controller cannot receive SYSVOL from a Samba one.
+- The Windows tools manage namespaces only on member servers, not on a Samba DC.
+- Only tested on Debian 13 with Samba 4.22 and Windows Server 2022.
+- Diagnostic reports, and DFS-R functions that use WMI, do not work for a Linux
+  server. Use `dfsr-web` or `journalctl -u dfsr-sync`.
 
 ## Tests
 

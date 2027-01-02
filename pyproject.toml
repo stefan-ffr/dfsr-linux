@@ -16,10 +16,14 @@ dfsr-admin = "dfsrlinux.admin:main"
 dfsr-probe = "dfsrlinux.probe:main"
 dfsr-receive = "dfsrlinux.receive:main"
 dfsr-sync = "dfsrlinux.sync:main"
+dfsr-web = "dfsrlinux.web:main"
 dfsnd = "dfsrlinux.dfsnd:main"
 
 [tool.setuptools]
 packages = ["dfsrlinux"]
+
+[tool.setuptools.package-data]
+dfsrlinux = ["web/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "dfsrlinux.__version__" }

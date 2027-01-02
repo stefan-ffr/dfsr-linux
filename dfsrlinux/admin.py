@@ -324,7 +324,8 @@ class Admin:
                 for s in self.directory.search(
                     above.dn, "one", "(objectClass=msDFSR-Subscription)",
                     ["msDFSR-ContentSetGuid", "msDFSR-Options",
-                     "msDFSR-ReadOnly"])]
+                     "msDFSR-ReadOnly", "msDFSR-Enabled", "msDFSR-RootPath",
+                     "msDFSR-StagingSizeInMb", "msDFSR-ConflictSizeInMb"])]
 
     def connect(self, group_name, hosts=()):
         """Connect members in both directions; all of them without hosts."""
@@ -354,6 +355,56 @@ class Admin:
                          "msDFSR-Options": "1",
                          "msDFSR-RdcEnabled": "TRUE",
                          "msDFSR-RdcMinFileSizeInKb": "64"})
+
+    def set_connection(self, group_name, receiver, sender, enabled):
+        """Switch one direction on or off. Both servers keep their files."""
+        found = self._existing_connection(group_name, receiver, sender)
+        for connection in found:
+            if connection.enabled != enabled:
+                self.directory.replace(connection.dn, "msDFSR-Enabled",
+                                       "TRUE" if enabled else "FALSE")
+                self.log("%s %s" % ("enabled" if enabled else "disabled",
+                                    connection.dn))
+
+    def disconnect(self, group_name, receiver, sender):
+        """Remove one direction of a connection."""
+        for connection in self._existing_connection(group_name, receiver, sender):
+            self._delete(connection.dn)
+
+    def _existing_connection(self, group_name, receiver, sender):
+        group = self.group(group_name)
+        found = adconfig.connections(
+            self.directory, self._member(group, receiver).dn,
+            self._member(group, sender).dn)
+        if not found:
+            raise adconfig.NotConfigured("%s does not receive from %s"
+                                         % (receiver, sender))
+        return found
+
+    def set_enabled(self, group_name, host, folder=None, enabled=True):
+        """Let a member take part in a replicated folder, or not."""
+        computer = adconfig.find_computer(self.directory, host).dn.lower()
+        for name, member, s in self._settings(group_name, host, folder):
+            if (member.lower() != computer or enabled
+                    == (s.text("msDFSR-Enabled", "").upper() == "TRUE")):
+                continue
+            self.directory.replace(s.dn, "msDFSR-Enabled",
+                                   "TRUE" if enabled else "FALSE")
+            self.log("%s: %s is %s" % (
+                name, member, "enabled" if enabled else "disabled"))
+
+    def remove_folder(self, group_name, folder):
+        """Stop replicating a folder on all members. Files are not touched."""
+        group = self.group(group_name)
+        found = [f for f in self.folders(group)
+                 if f.text("name").lower() == folder.lower()]
+        if not found:
+            raise adconfig.NotConfigured("no replicated folder named %s" % folder)
+        for member in self.members(group):
+            for s in self._subscriptions(member):
+                if s.raw("msDFSR-ContentSetGuid") == adconfig.guid(found[0]).bytes_le:
+                    self._delete(s.dn)
+        self._delete(found[0].dn)
 
     def init_sysvol(self):
         """Let all Samba domain controllers of the domain replicate SYSVOL.
@@ -533,11 +584,15 @@ def main(argv=None):
                    help="writable again; local changes until then are reverted")
     command("connect", "connect members in both directions").add_argument(
         "host", nargs="*", help="default: all members")
-    for name, text in (("remove-member", "remove a computer from a group"),
-                       ("remove-group", "remove a group and its members")):
+    for name, text, *arguments in (
+            ("disconnect", "remove one direction of a connection",
+             "receiver", "sender"),
+            ("remove-folder", "stop replicating a folder", "folder"),
+            ("remove-member", "remove a computer from a group", "host"),
+            ("remove-group", "remove a group and its members")):
         c = command(name, text + "; files are not touched")
-        if name == "remove-member":
-            c.add_argument("host")
+        for argument in arguments:
+            c.add_argument(argument)
         c.add_argument("--yes", action="store_true", required=True,
                        help="confirm the removal")
     args = p.parse_args(argv)
@@ -569,6 +624,10 @@ def main(argv=None):
             admin.set_read_only(args.group, args.host, args.folder, not args.off)
         elif args.command == "connect":
             admin.connect(args.group, args.host)
+        elif args.command == "disconnect":
+            admin.disconnect(args.group, args.receiver, args.sender)
+        elif args.command == "remove-folder":
+            admin.remove_folder(args.group, args.folder)
         elif args.command == "remove-member":
             admin.remove_member(args.group, args.host)
         elif args.command == "remove-group":

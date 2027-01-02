@@ -32,6 +32,7 @@ from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
 from .readonly import Guard
 from .scanner import Scanner
+from .status import Status
 
 RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
@@ -125,6 +126,7 @@ class Service:
         self._directory_lock = threading.Lock()
         self._controllers = (DomainControllers(settings.dc) if settings else None)
         self.receivers = {}  # {folder name: Receiver}
+        self.status = Status(host=settings.host if settings else None)
         self._reload = threading.Event()  # do not wait for CONFIG_INTERVAL
         self._unknown = threading.Lock()  # held during UNKNOWN_DELAY
 
@@ -232,14 +234,21 @@ class Service:
     def _receive(self, host, group, connection, folders):
         while True:
             pause = RETRY
+            for name, _ in folders.values():
+                self.status.partner(name, host, "connecting")
             try:
                 self._receive_from(host, group, connection, folders)
             except ERRORS as e:
                 if getattr(e, "code", None) == server.CONTENTSET_READ_ONLY:
                     log.info("%s is read-only and has nothing for us", host)
                     pause = MISSING_INTERVAL
+                    for name, _ in folders.values():
+                        self.status.partner(name, host, "read-only")
                 else:
                     log.warning("%s: %s", host, e)
+                    for name, _ in folders.values():
+                        self.status.partner(name, host, "error", error=str(e),
+                                            failed=int(time.time()))
             time.sleep(pause)
 
     def _receive_from(self, host, group, connection, folders):
@@ -281,6 +290,7 @@ class Service:
 
     def _synchronize(self, host, transport, connection, guid, name, receiver):
         """Return the number of the request for the next change."""
+        self.status.partner(name, host, "working")
         with contextlib.ExitStack() as further:
             result, generation = receiver.synchronize(
                 transport, connection,
@@ -288,8 +298,12 @@ class Service:
         if any(result):
             print("%s: %s: stored %d, removed %d, skipped %d, failed %d"
                   % (name, host, *result), flush=True)
+            self.status.partner(name, host, changed=int(time.time()),
+                                stored=result.stored, removed=result.removed)
         if result.failed:
             raise ReceiveError("%s is incomplete, trying again" % name)
+        self.status.partner(name, host, "current", last=int(time.time()),
+                            error=None)
         return transport.notify(connection, guid, generation)
 
     @contextlib.contextmanager
@@ -380,6 +394,9 @@ class Service:
             if ready:
                 try:
                     count = scanner.scan()
+                    self.status.folder(
+                        folder.name, scanned=int(time.time()), waiting=False,
+                        **({"changed": int(time.time())} if count else {}))
                 except ReceiveError as e:
                     log.warning("%s: no search for local changes: %s", folder.name, e)
                 else:
@@ -394,6 +411,7 @@ class Service:
                         signed = time.monotonic()
             elif not waiting:
                 waiting = True
+                self.status.folder(folder.name, waiting=True)
                 log.warning("%s: waiting for the first complete copy from a "
                             "partner", folder.name)
             # Nothing can be received during a search, so that gets its time, too.
@@ -530,6 +548,7 @@ class Service:
                     raise
                 log.warning("%s; looking again in %d seconds", e,
                             WAITING_INTERVAL)
+                self.status.set(problem=str(e))
             self._reload.wait(WAITING_INTERVAL)
             self._reload.clear()
 
@@ -543,14 +562,22 @@ class Service:
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
 
+        self.status.start()
         self.config = self._wait_for_config()
+        self.status.set(problem=None)
         os.sync()  # new names of an interrupted run may not be on disk yet
         partners, offered, folders = {}, {}, []
         for name, found in self.config.items():
+            self.status.folder(
+                name, group=found.local.group, folder=found.local.folder,
+                path=found.local.path, readOnly=found.read_only, error=None,
+                sends=sorted({p.split("$")[0].lower()
+                              for _, p in found.partners.values()}))
             try:
                 receiver = self._open(found)
             except ERRORS as e:
                 log.error("[%s] is not replicated: %s", name, e)
+                self.status.folder(name, error=str(e))
                 continue
             folders.append(found.local)
             self.receivers[name] = receiver

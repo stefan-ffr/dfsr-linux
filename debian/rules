@@ -5,7 +5,7 @@ ROOT = debian/dfsr-linux
 LIBRARY = $(ROOT)/usr/share/dfsr-linux
 
 %:
-	dh $@ --with python3 --buildsystem=none
+	dh $@ --with python3,installsysusers --buildsystem=none
 
 override_dh_auto_build:
 	# The same version in Python (0.1.0b1) and in Debian (0.1.0~b1)
@@ -18,13 +18,15 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 endif
 
 override_dh_auto_install:
-	install -d $(LIBRARY)/dfsrlinux $(ROOT)/usr/sbin
+	install -d $(LIBRARY)/dfsrlinux/web $(ROOT)/usr/sbin
 	install -m 644 dfsrlinux/*.py $(LIBRARY)/dfsrlinux
+	install -m 644 dfsrlinux/web/* $(LIBRARY)/dfsrlinux/web
 	sed 's/@MODULE@/sync/' debian/command.in > $(ROOT)/usr/sbin/dfsr-sync
 	sed 's/@MODULE@/admin/' debian/command.in > $(ROOT)/usr/sbin/dfsr-admin
 	sed 's/@MODULE@/nscli/' debian/command.in > $(ROOT)/usr/sbin/dfsn-admin
 	sed 's/@MODULE@/receive/' debian/command.in > $(ROOT)/usr/sbin/dfsr-receive
 	sed 's/@MODULE@/probe/' debian/command.in > $(ROOT)/usr/sbin/dfsr-probe
+	sed 's/@MODULE@/web/' debian/command.in > $(ROOT)/usr/sbin/dfsr-web
 	sed 's/@MODULE@/dfsnd/' debian/command.in > $(ROOT)/usr/sbin/dfsnd
 	chmod 755 $(ROOT)/usr/sbin/*
 	# Samba's RPC servers without the pipe netdfs, which dfsnd serves
@@ -36,9 +38,10 @@ override_dh_auto_install:
 		ln -s without-netdfs $(LIBRARY)/samba/rpcd_$$name || exit 1; done
 
 override_dh_installsystemd:
-	# All do nothing without configuration: dfsr-linux.conf, a share with
+	# All do nothing without configuration: dfsr-linux.conf, web.conf, a share with
 	# msdfs root = yes, rpc start on demand helpers = no
 	dh_installsystemd --name=dfsr-sync
+	dh_installsystemd --name=dfsr-web
 	dh_installsystemd --name=dfsnd
 	dh_installsystemd --name=dfs-dcerpcd
 
