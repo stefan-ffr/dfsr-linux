@@ -229,13 +229,14 @@ class Scanner:
             self._receiver.changed()
         return count
 
-    def _scan(self):
+    def _compare(self):
+        """Return (entries, blocked, known, staged, missing). known: {uid:
+        Record} of all objects that should be here, missing: a part of it."""
         receiver, state = self._receiver, self._state
         if not os.path.samestat(os.stat(receiver.root),
                                 os.fstat(receiver._root_fd)):
             raise ReceiveError("%s was replaced" % receiver.root)
         entries, blocked = [], []
-        started = time.monotonic()
         self._list(receiver._root_fd, None, os.fstat(receiver._root_fd).st_dev,
                    entries, blocked)
         known = {}
@@ -244,7 +245,6 @@ class Scanner:
                 continue
             if record.state == PRESENT:
                 known[uid] = record
-        version = state.version
         # After an interruption objects can wait in the staging directory. They
         # are not deleted, and the receiver takes care of them. It may need the
         # result of this scan for that, so do not wait for it.
@@ -252,6 +252,13 @@ class Scanner:
         missing = self._identify(entries, {
             uid: record for uid, record in known.items()
             if uid not in staged and not self._below(uid, staged, known)})
+        return entries, blocked, known, staged, missing
+
+    def _scan(self):
+        receiver, state = self._receiver, self._state
+        started = time.monotonic()
+        entries, blocked, known, staged, missing = self._compare()
+        version = state.version
         changes, unsettled = [], []
         # Listing takes time as well; most of it should be used for reading.
         now = time.monotonic()

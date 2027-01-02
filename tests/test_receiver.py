@@ -128,10 +128,12 @@ class Receive(Base):
             if u.name in ("d", "x"):
                 v.delete(uid)
         self.assertEqual(self.sync().failed, 0)
-        self.assertEqual(self.tree(), {"y": b"theirs"})
+        # Nobody has known d/z, so its directory stays.
+        self.assertEqual(self.tree(), {"d": None, "d/z": b"mine too",
+                                       "y": b"theirs"})
         kept = os.path.join(self.root, receiver.STAGING, receiver.FOREIGN)
-        self.assertEqual(sorted(name for _, _, files in os.walk(kept)
-                                for name in files), ["y", "z"])
+        self.assertEqual([name for _, _, files in os.walk(kept)
+                          for name in files], ["y"])
 
     def test_a_local_search_is_not_a_first_copy(self):
         state = receiver.State(os.path.join(self.dir, "state"))

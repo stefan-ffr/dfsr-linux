@@ -19,6 +19,7 @@ class Replica:
     def __init__(self, receiver):
         self._receiver = receiver
         self._callbacks = []
+        self.read_only = False  # a partner must not receive from here
         self.generation = 1
         receiver.changed = self._changed
 

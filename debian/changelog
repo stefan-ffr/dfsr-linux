@@ -11,5 +11,8 @@ dfsr-linux (0.1.0~b1) unstable; urgency=medium
   * File and directory filters are applied; dfsr-admin set-filter sets them.
   * Signs of life from Windows servers no longer stop replication, and this
     server sends its own, so that it is not forgotten after 60 quiet days.
+  * As on Windows, a file that was changed on one server and deleted on another
+    one stays, together with its directories.
+  * Read-only members; dfsr-admin set-read-only changes them.
 
  -- dfsr-linux <stefan-ffr@users.noreply.github.com>  Fri, 01 Jan 2027 18:00:00 +0100

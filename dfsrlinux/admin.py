@@ -6,6 +6,7 @@ can simply be repeated.
 """
 
 import argparse
+import contextlib
 import os
 import re
 import sys
@@ -273,34 +274,57 @@ class Admin:
     def set_primary(self, group_name, host, folder=None):
         """The files of this member start the replication, as with PrimaryMember
         of Set-DfsrMembership. It only matters before the first complete copy."""
-        group = self.group(group_name)
         computer = adconfig.find_computer(self.directory, host).dn.lower()
+        for name, member, s in self._settings(group_name, host, folder):
+            try:
+                options = int(s.text("msDFSR-Options", "0"))
+            except ValueError:
+                continue
+            wanted = options & ~1 | (member.lower() == computer)
+            if wanted != options:
+                self.directory.replace(s.dn, "msDFSR-Options", str(wanted))
+                self.log("%s: %s is %sprimary" % (
+                    name, member, "" if wanted & 1 else "not "))
+
+    def set_read_only(self, group_name, host, folder=None, read_only=True):
+        """A read-only member only receives, as with ReadOnly of
+        Set-DfsrMembership. What nobody has received from it yet is reverted,
+        also when it becomes writable again."""
+        computer = adconfig.find_computer(self.directory, host).dn.lower()
+        for name, member, s in self._settings(group_name, host, folder):
+            if (member.lower() != computer or read_only
+                    == (s.text("msDFSR-ReadOnly", "").upper() == "TRUE")):
+                continue
+            self.directory.replace(s.dn, "msDFSR-ReadOnly",
+                                   "TRUE" if read_only else "FALSE")
+            self.log("%s: %s is %s" % (
+                name, member, "read-only" if read_only else "writable"))
+
+    def _settings(self, group_name, host, folder):
+        """[(folder, DN of the computer, subscription)] of all members; host
+        has to be one of them."""
+        group = self.group(group_name)
         self._member(group, host)
         folders = {adconfig.guid(f): f.text("name") for f in self.folders(group)
                    if folder is None or f.text("name").lower() == folder.lower()}
         if not folders:
             raise adconfig.NotConfigured("no replicated folder named %s" % folder)
+        found = []
         for member in self.members(group):
-            reference = member.text("msDFSR-ComputerReference")
             for s in self._subscriptions(member):
-                try:
+                with contextlib.suppress(ValueError):
                     guid = uuid.UUID(bytes_le=s.raw("msDFSR-ContentSetGuid") or b"")
-                    options = int(s.text("msDFSR-Options", "0"))
-                except ValueError:
-                    continue
-                if guid not in folders:
-                    continue
-                wanted = options & ~1 | (reference.lower() == computer)
-                if wanted != options:
-                    self.directory.replace(s.dn, "msDFSR-Options", str(wanted))
-                    self.log("%s: %s is %sprimary" % (
-                        folders[guid], reference, "" if wanted & 1 else "not "))
+                    if guid in folders:
+                        found.append((folders[guid], member.text(
+                            "msDFSR-ComputerReference", "(no computer)"), s))
+        return found
 
     def _subscriptions(self, member):
         return [s for above in self._subscribers(member)
                 for s in self.directory.search(
                     above.dn, "one", "(objectClass=msDFSR-Subscription)",
-                    ["msDFSR-ContentSetGuid", "msDFSR-Options"])]
+                    ["msDFSR-ContentSetGuid", "msDFSR-Options",
+                     "msDFSR-ReadOnly"])]
 
     def connect(self, group_name, hosts=()):
         """Connect members in both directions; all of them without hosts."""
@@ -435,10 +459,17 @@ class Admin:
                     folder.text("msDFSR-FileFilter") or "-",
                     folder.text("msDFSR-DirectoryFilter") or "-"))
             members = self.members(group)
+            folders = {adconfig.guid(f): f.text("name")
+                       for f in self.folders(group)}
             names = {m.dn: m.text("msDFSR-ComputerReference", "(no computer)")
                      for m in members}
             for member in members:
                 self.log("  member %s" % names[member.dn])
+                for s in self._subscriptions(member):
+                    if s.text("msDFSR-ReadOnly", "").upper() == "TRUE":
+                        with contextlib.suppress(ValueError):
+                            self.log("    read-only: %s" % folders.get(uuid.UUID(
+                                bytes_le=s.raw("msDFSR-ContentSetGuid") or b"")))
                 for sender in members:
                     for c in adconfig.connections(self.directory, member.dn,
                                                   sender.dn,
@@ -494,6 +525,12 @@ def main(argv=None):
     c = command("set-primary", "let the files of one member start the replication")
     c.add_argument("host")
     c.add_argument("--folder", help="default: all folders of the group")
+    c = command("set-read-only", "let a member only receive; what nobody has "
+                "received from it yet is reverted")
+    c.add_argument("host")
+    c.add_argument("--folder", help="default: all folders of the group")
+    c.add_argument("--off", action="store_true",
+                   help="writable again; local changes until then are reverted")
     command("connect", "connect members in both directions").add_argument(
         "host", nargs="*", help="default: all members")
     for name, text in (("remove-member", "remove a computer from a group"),
@@ -528,6 +565,8 @@ def main(argv=None):
             admin.add_member(args.group, args.host, dict(args.path))
         elif args.command == "set-primary":
             admin.set_primary(args.group, args.host, args.folder)
+        elif args.command == "set-read-only":
+            admin.set_read_only(args.group, args.host, args.folder, not args.off)
         elif args.command == "connect":
             admin.connect(args.group, args.host)
         elif args.command == "remove-member":

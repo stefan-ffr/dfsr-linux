@@ -136,7 +136,15 @@ a member server (not on a DC):
 followed by `systemctl restart dfs-dcerpcd smbd` (more about it
 [below](#with-the-windows-tools)). Without it, `dfsr-admin add-member --path
 'data=D:\Data'` can set the path.
-Read-only members are not supported and are refused.
+
+A member can be read-only: `Set-DfsrMembership -ReadOnly $true` or `dfsr-admin
+set-read-only RG linux1`. Nobody receives from it. Windows blocks every change in
+such a folder with a file system driver; here, changes are found by the next
+search and reverted: what was changed, moved or deleted comes back from a partner,
+and new files are moved to `.dfsr-staging/preexisting`. Set `read only = yes` for
+the Samba share, so that users get an error instead. As on Windows, changes that
+no partner has received yet are reverted when a member becomes read-only, and also
+when it becomes writable again.
 
 `--check` changes nothing; it looks for each folder in AD and prints its partners.
 One process serves all folders. For a single

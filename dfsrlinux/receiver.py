@@ -38,6 +38,7 @@ from .filters import Filter
 
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
+LAST_TIME = 2 ** 64 - 1
 FENCE = 3  # what Windows uses for ordinary changes
 PREEXISTING = "preexisting"
 CLEAN_ERRORS = OSError, RecursionError  # users may have made very deep trees
@@ -369,9 +370,21 @@ class State:
             self._db.execute("PRAGMA synchronous = FULL")
 
     def commit(self, changes, version, incomplete=None):
-        """Store local changes, [(Update, state, seen)], in one step."""
+        """Store local changes, [(Update, state, seen)], in one step.
+
+        The versions that are replaced go into the vector at once, although the
+        run that has brought them may not be complete: a partner keeps an object
+        if it is deleted by somebody who does not know its last version."""
+        vector, replaced = self.vector, []
+        for update, _, _ in changes:
+            old = self.get(update.uid)
+            if old and old.state == PRESENT and old.order != INCOMPLETE:
+                db, number = split_key(old.gvsn)
+                if db != self.db and not covers(vector, db, number):
+                    replaced.append((str(db), str(number - 1), str(number)))
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            self._db.executemany("INSERT INTO vector VALUES (?, ?, ?)", replaced)
             for update, state, seen in changes:
                 self.put(update, state)
                 self.see(update.uid, seen)
@@ -426,6 +439,83 @@ class State:
     def set_listed(self, connection):
         if not self.listed(connection):
             self._remember("listed %s" % connection, "")
+
+    def unset_listed(self, connection="%"):
+        """This partner has to list everything again. Default: all of them."""
+        self._db.execute("DELETE FROM info WHERE name LIKE ?",
+                         ("listed %s" % connection,))
+
+    def skipped(self, parent):
+        """The last known versions of what was not stored in this directory."""
+        return [unpack(raw) for raw, in self._db.execute(
+            "SELECT raw FROM objects WHERE parent = ? AND state = ? "
+            "AND raw IS NOT NULL", (key(parent), SKIPPED))]
+
+    @property
+    def mode(self):
+        """"new": read-only since a moment ago, "ro": read-only, "back": not any
+        more, but local changes from that time have to be reverted once."""
+        return self._info("mode")
+
+    @mode.setter
+    def mode(self, mode):
+        self._remember("mode", mode)
+
+    @property
+    def former(self):
+        """GUID of the versions from here before it became read-only. Partners
+        may not know all of them."""
+        found = self._info("former")
+        return UUID(found) if found else None
+
+    def become_read_only(self):
+        """Versions from before are treated like those of another server."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if self.version != FIRST_VERSION:
+                self._remember("former", str(self.db))
+                self._remember("db", str(uuid4()))
+                self._remember("version", str(FIRST_VERSION))
+                self.unset_listed()
+            self.mode = "new"
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
+    def unknown_former(self, vector):
+        """Objects with versions from before that are not in vector."""
+        former = self.former
+        return [(uid, record) for uid, record in self.objects()
+                if record.state != SKIPPED and split_key(record.gvsn)[0] == former
+                and not covers(vector, *split_key(record.gvsn))] if former else []
+
+    def spoil(self, uids):
+        """These have to be fetched again."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.executemany("UPDATE objects SET ord = ? WHERE uid = ?",
+                                 [(INCOMPLETE, key(uid)) for uid in uids])
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
+    def spoiled(self):
+        return [unpack(raw) for raw, in self._db.execute(
+            "SELECT raw FROM objects WHERE ord = ? AND state = ? "
+            "AND raw IS NOT NULL", (INCOMPLETE, PRESENT))]
+
+    def forget_former(self, uids):
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.executemany("DELETE FROM objects WHERE uid = ?",
+                                 [(key(uid),) for uid in uids])
+            self._db.execute("DELETE FROM info WHERE name = 'former'")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
 
     def put_gone(self, update):
         """If a power failure undoes this, the scanner finds the deletion."""
@@ -494,8 +584,10 @@ class Receiver:
         self._receiving = Turns()  # one partner after the other
         self._runs = 0             # partners that are not finished yet
         self.filter = Filter()
+        self.read_only = False         # see set_read_only()
         self.changed = lambda: None    # called when partners have to look again
-        self._partner = []             # version vector of the partner
+        self._partner = None           # version vector of the partner
+        self._connection = None        # with this partner
         self._unsynced = set()         # directories with new names
         state.bind(folder, self.root)
         # Users may be able to rename things in root, so both directories are
@@ -580,6 +672,50 @@ class Receiver:
             uid = record.parent
         return False
 
+    def set_read_only(self, read_only):
+        """Call it before anything else. A read-only folder is a copy: what
+        happens here is reverted (readonly.py). As on Windows, every change of
+        this setting begins with that, so local changes that nobody has heard of
+        are lost; files end up in .dfsr-staging/preexisting."""
+        mode = self.state.mode
+        if read_only and mode not in ("new", "ro"):
+            self.state.become_read_only()
+        elif not read_only and mode in ("new", "ro"):
+            self.state.mode = "back"
+        self.read_only = self.state.mode in ("new", "ro", "back")
+
+    def _begin_former(self, vector):
+        """Let a partner replace versions that only we know."""
+        unknown = self.state.unknown_former(vector)
+        if unknown:
+            log.warning("read-only: %d local changes that the partner does not "
+                        "know are reverted", len(unknown))
+            self.state.unset_listed()
+            self.state.spoil(uid for uid, _ in unknown)
+
+    def _end_former(self, vector):
+        """The partner had nothing in place of these."""
+        left = [(uid, record) for uid, record in self.state.unknown_former(vector)
+                if record.order == INCOMPLETE]
+        for uid, record in left:
+            if record.state == PRESENT and not record.directory:
+                self._move_away(uid, record)
+                if self._staged(uid):
+                    self._keep_foreign(key(uid), self._staging_fd)
+        for uid, record in left:
+            if record.state == PRESENT and record.directory:
+                self._move_away(uid, record)
+                self._remove(uid)
+        self.state.forget_former(uid for uid, _ in left)
+
+    def repair(self, updates, download):
+        """Fetch known versions again, for readonly.py."""
+        with self._receiving, self.lock:
+            self._partner = None
+            result = self.apply(updates, download)
+            self._sync_directories()
+        return result
+
     def _hide(self, uid):
         """A partner has given a filtered name to an object that is here."""
         self._move_away(uid, self.state.get(uid))
@@ -629,6 +765,16 @@ class Receiver:
         except FileNotFoundError:
             return False
 
+    @staticmethod
+    def _is_kind(name, parent, directory):
+        """Is there an object of this kind? Somebody could have replaced a file
+        by a directory of the same name."""
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode)
+
     # --- steps ---
 
     def _move_away(self, uid, record):
@@ -640,7 +786,7 @@ class Receiver:
         except (ReceiveError, FileNotFoundError, NotADirectoryError):
             return
         try:
-            if self._exists(record.name, parent):
+            if self._is_kind(record.name, parent, record.directory):
                 os.rename(record.name, key(uid), src_dir_fd=parent,
                           dst_dir_fd=self._staging_fd)
         finally:
@@ -680,7 +826,7 @@ class Receiver:
     def _lost(self, record, name, parent):
         """Does the partner not know what is stored locally?"""
         db, version = split_key(record.gvsn)
-        if db == self.state.db and not covers(self._partner, db, version):
+        if db == self.state.db and not covers(self._partner or (), db, version):
             return True
         if not record.seen or record.directory:
             return False
@@ -697,7 +843,8 @@ class Receiver:
     def _conflicts(self):
         """Name and descriptor of the directory for what has to give way."""
         # Not state.synchronized: that is also true after a local search.
-        kind = FOREIGN if self.state.vector else PREEXISTING
+        kind = (FOREIGN if self.state.vector and self.state.mode != "new"
+                else PREEXISTING)
         return kind, self._private_directory(kind, self._staging_fd)
 
     def _keep_copy(self, name, parent):
@@ -882,7 +1029,8 @@ class Receiver:
             in_place = (old is not None and old.state == PRESENT
                         and (old.parent, old.name) == (update.parent, update.name)
                         and not self._staged(update.uid)
-                        and self._exists(update.name, parent))
+                        and self._is_kind(update.name, parent,
+                                          update.is_directory))
             if in_place and update.is_directory:
                 self._written = self._fetch(downloads, update, update.name, parent)
                 return False
@@ -917,28 +1065,67 @@ class Receiver:
             if self._exists(new, staging):
                 self._discard(new)
 
-    def _put_back(self):
+    def _put_back(self, complete):
         """Put objects in staging back that no partner tells about any more,
-        for example because it has a filter for the new name."""
+        for example because it has a filter for the new name. If the run was not
+        complete, this is only an attempt: a partner may be waiting for them."""
         for uid in self.staged():
             record = self.state.get(uid)
             if record is None or record.state != PRESENT:
                 continue
-            try:
-                parent = self._directory_fd(record.parent)
-            except (OSError, ReceiveError):
-                parent = None
-            try:
-                if parent is not None and not self._exists(record.name, parent):
-                    os.rename(key(uid), record.name, src_dir_fd=self._staging_fd,
-                              dst_dir_fd=parent)
-                    self._unsynced.add(record.parent)
-                    log.info("put back %s", record.name)
-                else:
-                    self._hide(uid)
-            finally:
-                if parent is not None:
-                    os.close(parent)
+            if (not self._returns_to_place(uid, record) and complete
+                    and not self._rescue(uid, record)):
+                self._hide(uid)
+
+    def _rescue(self, uid, record):
+        """The directory above is deleted, but this is not, or its name is used
+        again before a partner has heard of this version. Return whether it has
+        got another place now, as a new version."""
+        parent = record.parent
+        while parent != self.root_uid:
+            above = self.state.get(parent)
+            if above is None or above.state == SKIPPED or self._staged(parent):
+                return False
+            if above.state == PRESENT:
+                break
+            parent = above.parent
+        if not record.raw or self.read_only:
+            return False
+        if parent == record.parent and not self._is_unknown(record):
+            return False  # its name is used again, and the partner agrees
+        update, name = unpack(record.raw), record.name
+        while not self._is_free(parent, name, update, {}):
+            name = "%s (%s)" % (record.name[:50], secrets.token_hex(4))
+        version = self.state.version + 1
+        self.state.commit([(self.mint(
+            update, version, name=name, parent_db=parent[0],
+            parent_version=parent[1]), PRESENT, None)], version,
+            incomplete=uid if record.order == INCOMPLETE else None)
+        log.warning("%s could not stay in its place, it is now %s",
+                    record.name, name)
+        return self._returns_to_place(uid, self.state.get(uid))
+
+    def put_back(self, uid):
+        return self._returns_to_place(uid, self.state.get(uid))
+
+    def _returns_to_place(self, uid, record):
+        """Put a staged object where the state says that it is, if possible."""
+        try:
+            parent = self._directory_fd(record.parent)
+        except (OSError, ReceiveError):
+            return False
+        try:
+            if self._exists(record.name, parent):
+                return False
+            os.rename(key(uid), record.name, src_dir_fd=self._staging_fd,
+                      dst_dir_fd=parent)
+        except OSError:
+            return False
+        finally:
+            os.close(parent)
+        self._unsynced.add(record.parent)
+        log.info("put back %s", record.name)
+        return True
 
     def _remove(self, uid):
         """Delete a staged object. Unknown content of a directory is kept."""
@@ -1000,6 +1187,126 @@ class Receiver:
         known.update(dict.fromkeys(way, found))
         return found
 
+    def _keep_unknown(self, latest, dead, records):
+        """What a partner has deleted without knowing its last version stays, as
+        a new version, together with the directories above. Windows calls this
+        reanimation."""
+        if self._partner is None or self.read_only:
+            return
+        keep = []
+        for uid, update in dead.items():
+            record = records[uid]
+            if (record is None or record.state != PRESENT or uid == self.root_uid
+                    or self._staged(uid)):
+                continue
+            if self._is_unknown(record) or self._is_changed(uid, record):
+                keep.append(uid)
+            elif record.directory:
+                below = [uid]
+                for directory in below:
+                    for child in self.state.children(directory):
+                        if child in latest or child in below:
+                            continue
+                        found = self.state.get(child)
+                        if self._is_unknown(found):
+                            keep.append(child)
+                        elif found.directory:
+                            below.append(child)
+        revived = {}
+        for uid in keep:
+            way, seen = [], set()
+            while uid != self.root_uid and uid not in revived:
+                record = self.state.get(uid) if uid not in seen else None
+                seen.add(uid)
+                if (record is None or record.state != PRESENT or not record.raw
+                        or uid in dead and dead[uid].name_conflict):
+                    break  # gone for good
+                if uid in dead:
+                    way.append((uid, record))
+                uid = record.parent
+            else:
+                revived.update(way)
+        if not revived:
+            return
+        version, changes = self.state.version, []
+        for uid, record in revived.items():
+            version += 1
+            old, deleted = unpack(record.raw), dead.pop(uid)
+            del latest[uid]
+            changes.append((self.mint(
+                old._replace(clock=max(old.clock, deleted.clock)), version,
+                created=max(old.created, deleted.created),
+                fence=max(old.fence, deleted.fence)), PRESENT, record.seen))
+            log.info("%s was deleted elsewhere, but has changed here", record.name)
+        self.state.commit(changes, version)
+
+    def _restore_parents(self, latest, live):
+        """Something new has come for a directory that is deleted here. So the
+        directory comes back from the partner, as a new version. Windows calls
+        this a reanimation race."""
+        if self.read_only:
+            return
+        found = {}
+        for update in list(live.values()):
+            way, seen, uid = [], set(), update.parent
+            while uid != self.root_uid and uid not in latest and uid not in found:
+                record = self.state.get(uid) if uid not in seen else None
+                seen.add(uid)
+                if record is None or record.state == SKIPPED or not record.raw:
+                    way = []
+                    break
+                if record.state == GONE:
+                    old = unpack(record.raw)
+                    if old.name_conflict or not old.is_directory:
+                        way = []
+                        break
+                    way.append((uid, old))
+                uid = record.parent
+            found.update(way)
+        if not found:
+            return
+        version = self.state.version
+        for uid, old in found.items():
+            version += 1
+            live[uid] = self.mint(old, version, present=1)
+            log.info("%s is needed again", old.name)
+        self.state.commit([], version)
+
+    def _is_restored(self, update, record):
+        """Is this from _restore_parents()? If it cannot be stored, nobody may
+        hear of the new version: it stays deleted."""
+        return (update.gvsn_db == self.state.db
+                and record is not None and record.state == GONE)
+
+    def _is_unknown(self, record):
+        """Has the partner never heard of this version?"""
+        return (record.order != INCOMPLETE
+                and not covers(self._partner, *split_key(record.gvsn)))
+
+    def _is_changed(self, uid, record):
+        """Is there something that the next search will find?"""
+        try:
+            fd = self._open(uid, record)
+        except (OSError, ReceiveError):
+            return False
+        try:
+            if not record.directory:
+                return bool(record.seen) and not same(fingerprint(fd), record.seen)
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                return False
+            names = {self.state.get(c).name for c in self.state.children(uid)}
+            for entry in set(os.listdir(fd)) - names:
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                directory = stat.S_ISDIR(info.st_mode)
+                if ((directory or stat.S_ISREG(info.st_mode))
+                        and not self.filter(entry, directory)):
+                    return True
+            return False
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
     def _with_parents(self, uids, live):
         """uids and the directories in live they are waiting for."""
         found, known = set(), {}
@@ -1041,6 +1348,7 @@ class Receiver:
                     self.give_sign()
                 continue
             if (record and record.raw and update.present
+                    and record.order != INCOMPLETE  # see _begin_former()
                     and unpack(record.raw).name_conflict):
                 del latest[uid]  # has lost its name for good
                 continue
@@ -1078,13 +1386,20 @@ class Receiver:
                         self.state.installed(update, self._look(update), True)
                     else:
                         self.state.put(update, record.state)
+                if staged and (record.state == PRESENT and record.raw
+                               and record.order > order(update)):
+                    # Ours is newer. The partner may be waiting for it, too.
+                    staged = not self._returns_to_place(uid, record)
                 if record.state == GONE or (record.state == PRESENT
                                             and not staged):
                     del latest[uid]
         live = {u: x for u, x in latest.items() if x.present}
         dead = {u: x for u, x in latest.items() if not x.present}
 
-        self.incomplete = False
+        self._keep_unknown(latest, dead, records)
+        self._restore_parents(latest, live)
+
+        self.returned = set()  # directories that were missing until now
         self._offered = {}
 
         self._losers = self._losing_directories(live, dead)
@@ -1138,6 +1453,9 @@ class Receiver:
                         continue
                     self._written = None
                     hidden = self._is_hidden(update)
+                    if hidden and not self.returned:
+                        # First, in case that this run does not end well.
+                        self.state.unset_listed(self._connection)
                     try:
                         self._require_parent(update)
                         if self._name_conflict(update):
@@ -1155,11 +1473,15 @@ class Receiver:
                                 and not self._staged(update.uid)):
                             self._move_away(update.uid, old)
                         self._dispose(update.uid, old)
-                        self.state.put(e.update, GONE)
+                        if not self._is_restored(update, old):
+                            self.state.put(e.update, GONE)
                         log.info("removed %s", update.name)
                         removed += 1
                     except Unsupported as e:
                         old = self.state.get(update.uid)
+                        if self._is_restored(update, old):
+                            log.info("%s stays deleted: %s", update.name, e)
+                            continue
                         if old and old.state == PRESENT:
                             if (update.is_directory
                                     and self._is_filtered(update.parent)):
@@ -1182,7 +1504,8 @@ class Receiver:
                         failed.append(update.uid)
                     else:
                         log.info("stored %s", update.name)
-                        self.incomplete |= hidden
+                        if hidden:
+                            self.returned.add(update.uid)
                         self.state.installed(update, self._look(update),
                                              durable=not recorded)
                         stored += 1
@@ -1261,7 +1584,8 @@ class Receiver:
     def mint(self, update, version, **fields):
         """A local change of update."""
         return update._replace(
-            clock=max(to_filetime(time.time_ns()), update.clock + 1),
+            clock=max(to_filetime(time.time_ns()),
+                      min(update.clock + 1, LAST_TIME)),
             gvsn_db=self.state.db, gvsn_version=version, **fields)
 
     def give_sign(self):
@@ -1272,7 +1596,8 @@ class Receiver:
         old = self.state.get(uid)
         if old:
             old = unpack(old.raw)
-            clock = old.clock + (not old.present)
+            # The clock comes from a partner; it must still fit into 64 bits.
+            clock = min(old.clock + (not old.present), LAST_TIME)
         self.state.commit([(frstrans.Update(
             1, 0, 0, FENCE, clock, 0, folder, bytes(20), bytes(16), *uid,
             self.state.db, version, UUID(int=0), 0, "VersionVectorTombstone", 0),
@@ -1296,9 +1621,21 @@ class Receiver:
             except (OSError, ReceiveError):
                 continue
             try:
-                if not self._exists(record.name, parent):
+                if not self._is_kind(record.name, parent, record.directory):
+                    continue  # gone, or replaced by something unknown
+                if (record.order == INCOMPLETE and self.state.former
+                        and split_key(record.gvsn)[0] == self.state.former):
+                    self._move_away(uid, record)  # see _begin_former()
                     continue
                 other = unpack(record.raw)
+                if self.read_only:
+                    # Partners do not keep two objects with one name. Something
+                    # here is outdated, or they have not settled it yet.
+                    if order(other) > order(update):
+                        raise ReceiveError("another object has this name")
+                    self._move_away(uid, record)
+                    self.state.spoil([uid])
+                    continue
                 log.warning("conflict: two objects are named %s", update.name)
                 if order(other) > order(update) and uid not in self._losers:
                     if self._staged(update.uid):
@@ -1340,11 +1677,15 @@ class Receiver:
                 name = "%s (%s)" % (first[:50], secrets.token_hex(4))
         log.warning("conflict: %s was moved into a directory below itself, "
                     "it becomes %s", update.name, name)
-        self.incomplete |= self._is_hidden(update)
+        if self._is_hidden(update):
+            self.state.unset_listed(self._connection)
+            self.returned.add(update.uid)
         version = self.state.version + 1
         kept = self.mint(update, version, name=name, parent_db=parent[0],
                          parent_version=parent[1])
-        self._move_away(update.uid, self.state.get(update.uid) or kept)
+        record = self.state.get(update.uid)
+        if record:
+            self._move_away(update.uid, record)
         if not self._staged(update.uid):
             # Otherwise the scanner would think that it was deleted.
             os.mkdir(key(update.uid), 0o700, dir_fd=self._staging_fd)
@@ -1428,6 +1769,25 @@ class Receiver:
             return False
         record = self.state.get(update.uid)
         return record is not None and record.state != PRESENT
+
+    def skipped_in(self, directories):
+        """What the partner has and was skipped because of these directories.
+
+        Nobody lists it again, because it is not new. Asking for everything
+        would help as well, but Windows needs 16 ms for every object."""
+        found, elsewhere = [], False
+        directories = list(directories)
+        for uid in directories:
+            for update in self.state.skipped(uid):
+                if update.is_directory and update.uid not in directories:
+                    directories.append(update.uid)
+                if covers(self._partner, update.gvsn_db, update.gvsn_version):
+                    found.append(update)
+                else:
+                    elsewhere = True
+        if elsewhere:
+            self.state.unset_listed()
+        return found
 
     def _require_parent(self, update):
         if update.uid == self.root_uid or update.parent == self.root_uid:
@@ -1531,6 +1891,9 @@ class _Run:
         self._generation, self._vector = self._transport.version_vector(
             self._connection, self._folder)
         with receiver._receiving, receiver.lock:
+            # A partner that has nothing yet must not empty this server.
+            if receiver.state.former and self._vector:
+                receiver._begin_former(self._vector)
             wanted = (subtract(self._vector, receiver.state.everything())
                       if receiver.state.listed(self._connection)
                       else self._vector)
@@ -1546,20 +1909,27 @@ class _Run:
 
     def _complete(self, wanted):
         receiver = self._receiver
-        result, incomplete = self._apply(self._updates(wanted))
+        result, returned = self._apply(self._updates(wanted))
         for _ in range(10):
-            if not incomplete:
+            with receiver._receiving, receiver.lock:
+                receiver._partner = self._vector
+                updates = receiver.skipped_in(returned)
+            if not updates:
                 break
-            # Children of a directory that was skipped or deleted until now are
-            # not new, so the partner has to list everything once more.
-            again, incomplete = self._apply(self._updates(self._vector))
+            again, returned = self._apply(updates)
             result = Result(result.stored + again.stored,
                             result.removed + again.removed,
                             again.skipped, result.failed + again.failed)
-        if not result.failed:
+        if result.failed:
             with receiver._receiving, receiver.lock:
                 if receiver._runs == 1:
-                    receiver._put_back()
+                    receiver._put_back(complete=False)
+        else:
+            with receiver._receiving, receiver.lock:
+                if receiver._runs == 1:
+                    receiver._put_back(complete=True)
+                if receiver.state.former:
+                    receiver._end_former(self._vector)
                 receiver._sync_directories()
                 receiver.state.vector = union(receiver.state.vector,
                                               self._vector)
@@ -1569,20 +1939,21 @@ class _Run:
 
     def _apply(self, rest):
         receiver, transport = self._receiver, self._transport
-        total, incomplete, urgent = Result(0, 0, 0, 0), False, set()
+        total, returned, urgent = Result(0, 0, 0, 0), set(), set()
         while True:
             with receiver._receiving, receiver.lock:
                 receiver._partner = self._vector
+                receiver._connection = self._connection
                 result = receiver.apply(
                     rest, lambda update: transport.download(self._connection,
                                                             update),
                     self._more and self._connect, self._interrupt, urgent)
-                incomplete |= receiver.incomplete
+                returned |= receiver.returned
                 rest = receiver.rest
             total = Result(*map(sum, zip(total, result)))
             fresh, self._fresh = self._fresh, []
             if not rest and not fresh:
-                return total, incomplete
+                return total, returned
             urgent = ({u.uid for u in fresh}
                       | urgent & {u.uid for u in rest})
             rest += fresh

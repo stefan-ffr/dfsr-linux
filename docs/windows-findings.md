@@ -100,6 +100,28 @@ and refuses that partner.
 
 After many failures Windows waits several minutes before it connects again.
 
+### Deleted here, changed there
+
+Observed between two servers with Windows Server 2022 whose connection was
+suspended. `C:\Windows\debug\Dfsr*.log` names the reasons.
+
+- A partner keeps an object if the server that deletes it does not know its last
+  version ("Local uidRelated has a version unknown to upstream"), no matter which
+  change was later. It gets a new version and comes back on the other server. The
+  same is true for renamed files and directories.
+- A new or changed file in a deleted directory keeps the directories above it,
+  too. Everything else in there is deleted.
+- If something new arrives for a directory that the receiver has deleted, it
+  fetches the directory again ("Re-animation race: parent directory should be
+  re-animated before child can be replicated") and gives it a new version.
+- What counts is the version vector at that moment. Whoever deletes a file that
+  has just arrived has to announce its version before or with the deletion.
+
+Two directories with the same name that were created at the same time are **not**
+merged: the files of the loser go to `ConflictAndDeleted`. A server that gets the
+entries of such a directory answers with tombstones that have `nameConflict` set,
+so they cannot come back.
+
 ### Signs of life ("version vector tombstones")
 
 - When its service starts, Windows Server 2022 sends an update named
@@ -125,6 +147,20 @@ Two members with Windows Server 2022, filters changed with
   an allowed name arrives at the partner as another file, next to the old one.
 - **Filter removed:** every matching file that still exists is new, so files that
   were deleted on one server in the meantime come back.
+
+### Read-only members
+
+`Set-DfsrMembership -ReadOnly`, seen with Windows Server 2022.
+
+- Switching it on or off starts an initial copy, with the events 4102 and 4104,
+  next to 4620 (read-only) and 4622 (writable). Files that exist only there are
+  moved to `PreExisting`; changed and deleted files come back. Filtered files
+  stay.
+- Afterwards every change is refused with "Access is denied", also for
+  administrators, for filtered names and for attributes.
+- `EstablishSession` for the folder of such a member fails with
+  `FRS_ERROR_CONTENTSET_READ_ONLY` (0x2375), according to the specification. A
+  partner must not take that for a broken connection.
 
 ## DFS namespaces
 

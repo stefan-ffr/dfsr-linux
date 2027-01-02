@@ -26,6 +26,7 @@ ERROR_SHARING_VIOLATION = 32
 ERROR_INVALID_PARAMETER = 87
 ERROR_OPERATION_ABORTED = 995
 CONNECTION_INVALID, CONTENTSET_NOT_FOUND = 0x2342, 0x2344
+CONTENTSET_READ_ONLY = 0x2375
 INCOMPATIBLE_VERSION = 0x235A
 ERROR_NO_SYSTEM_RESOURCES = 1450
 OBJECT_NOT_FOUND = 0x2363  # not documented, Windows sends it for unknown UIDs
@@ -188,6 +189,8 @@ class Handler:
         session = self._session(call, connection)
         if self._folders.get(folder, (None,))[0] != session.group:
             raise Refused(CONTENTSET_NOT_FOUND)
+        if getattr(self._folders[folder][1], "read_only", False):
+            raise Refused(CONTENTSET_READ_ONLY)
         with session.lock:
             session.folders.add(folder)
             session.waiting.pop(folder, None)

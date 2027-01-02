@@ -234,6 +234,17 @@ class SambaAD(unittest.TestCase):
                 [(h, s.folder) for h in ("fs1", "deb1") for s in
                  adconfig.subscriptions(self.directory, h) if s.primary],
                 [(host, "one")])
+        for args, expected in (([], ["one", "two"]),
+                               (["--off", "--folder", "one"], ["two"])):
+            self.run_admin("set-read-only", name, "deb1", *args)
+            self.assertEqual("", self.run_admin("set-read-only", name, "deb1",
+                                                *args))
+            self.assertEqual(
+                sorted((h, s.folder) for h in ("fs1", "deb1") for s in
+                       adconfig.subscriptions(self.directory, h) if s.read_only),
+                [("deb1", f) for f in expected])
+            self.assertEqual(self.run_admin("show", name).count("read-only: "),
+                             len(expected))
         self.assertEqual(found["one"].folder_guid,
                          [f.guid for f in p.folders if f.name == "one"][0])
 

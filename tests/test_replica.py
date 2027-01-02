@@ -45,21 +45,21 @@ class Member:
                 dcerpc.Connection("127.0.0.1", other.server.port,
                                   frstrans.INTERFACE, timeout=10)))
 
+        def patch(download):
+            def patched(*args):
+                before_download()
+                return download(*args)
+            return patched if before_download else download
+
         def more():
-            return [functools.partial(connect().download, other.connection)
+            return [functools.partial(patch(connect().download), other.connection)
                     for _ in range(3)]
 
         with contextlib.ExitStack() as stack:
             transport = connect()
             transport.establish_connection(other.group, other.connection)
             transport.establish_session(other.connection, self.folder)
-            if before_download:
-                download = transport.download
-
-                def patched(*args):
-                    before_download()
-                    return download(*args)
-                transport.download = patched
+            transport.download = patch(transport.download)
             return self.receiver.synchronize(transport, other.connection, more)[0]
 
     def path(self, *parts):
@@ -187,10 +187,13 @@ class TwoWay(unittest.TestCase):
         a.write("stays", b"3")
         a.scanner.scan()
 
+        lock = threading.Lock()
+
         def delete():
-            if os.path.exists(a.path("dir")):
-                shutil.rmtree(a.path("dir"))
-                a.scanner.scan()
+            with lock:
+                if os.path.exists(a.path("dir")):
+                    shutil.rmtree(a.path("dir"))
+                    a.scanner.scan()
         result = b.fetch_from(a, delete)
         self.assertEqual((result.stored, result.failed), (1, 0))
         self.assertEqual(b.tree(), {"stays": b"3"})
@@ -558,8 +561,34 @@ class TwoWay(unittest.TestCase):
         self.assertLess(steps.index("stored"), 20)
         self.assertEqual(self.sync(), {"important": b"new"})
 
-    def test_directory_deleted_here_wins_there(self):
-        """Its entries were skipped while it was missing."""
+    def test_waiting_for_a_directory_that_is_deleted(self):
+        """After a failure or an interruption, something known can wait in the
+        staging directory while its directory is deleted."""
+        os.makedirs(self.a.path("top/dir"))
+        self.a.write("top/dir/x", b"x")
+        self.a.write("top/x", b"other")
+        self.a.scanner.scan()
+        self.b.fetch_from(self.a)
+        uid = next(u for u, r in self.b.state.objects()
+                   if r.name == "x" and r.parent != self.b.state.get(
+                       r.parent).parent and self.b.state.get(r.parent).name == "dir")
+        os.rename(self.b.path("top/dir/x"),
+                  self.b.path(receiver.STAGING, receiver.key(uid)))
+        os.rmdir(self.b.path("top/dir"))
+        self.b.scanner.scan()
+        self.a.write("new", b"new")
+        self.a.scanner.scan()
+        self.b.fetch_from(self.a)
+        tree = self.b.tree()
+        name = next(n for n in tree if n.startswith("top/x ("))
+        self.assertEqual(tree[name], b"x")
+        self.assertNotIn("top/dir", tree)
+        self.b.scanner.scan()
+        self.a.fetch_from(self.b)
+        self.assertEqual(self.a.tree(), tree)
+
+    def test_directory_deleted_here_is_used_there(self):
+        """Something new in it brings it back, as on Windows."""
         os.mkdir(self.a.path("dir"))
         self.sync()
         os.rmdir(self.b.path("dir"))
@@ -567,7 +596,7 @@ class TwoWay(unittest.TestCase):
         self.a.write("dir/file", b"x")
         self.a.scanner.scan()
         self.b.fetch_from(self.a)
-        self.assertEqual(self.b.tree(), {})
+        self.assertEqual(self.b.tree(), {"dir": None, "dir/file": b"x"})
         time.sleep(.01)
         os.rename(self.a.path("dir"), self.a.path("renamed"))
         self.assertEqual(self.sync(), {"renamed": None, "renamed/file": b"x"})
@@ -728,7 +757,78 @@ class TwoWay(unittest.TestCase):
             self.assertFalse(member.fetch_from(other).failed)
         last = receiver.unpack(self.b.state.get(uid).raw)
         self.assertEqual((last.present, last.gvsn_db), (1, self.a.state.db))
+        # A clock at its end must not stop anything.
+        self.a.state.put(last._replace(present=0, clock=2 ** 64 - 1),
+                         receiver.SKIPPED)
+        self.a.receiver.give_sign()
+        self.assertFalse(self.b.fetch_from(self.a).failed)
         self.assertEqual(set(self.sync()), {"x"})
+
+    def test_deleted_here_changed_there(self):
+        """As observed between two Windows servers."""
+        for name in "ab":
+            os.makedirs(self.a.path(name + "/sub"))
+            for file in "/old", "/sub/deep":
+                self.a.write(name + file, b"1")
+        os.mkdir(self.a.path("c"))
+        for name in "c/old", "e1", "e2", "e3":
+            self.a.write(name, b"1")
+        self.sync()
+        self.b.write("e1", b"changed")
+        self.b.write("a/new", b"1")
+        self.b.write("b/sub/deep", b"changed")
+        os.rename(self.b.path("c"), self.b.path("c2"))
+        os.rename(self.b.path("e2"), self.b.path("e2new"))
+        self.b.scanner.scan()
+        for name in "abc":
+            shutil.rmtree(self.a.path(name))
+        for name in "e1", "e2", "e3":
+            os.unlink(self.a.path(name))
+        self.a.scanner.scan()
+        self.b.fetch_from(self.a)
+        tree = self.sync()
+        self.assertEqual(set(tree), {"a", "a/new", "b", "b/sub", "b/sub/deep",
+                                     "c2", "e1", "e2new"})
+        self.assertEqual(tree["e1"], b"changed")
+        self.assertEqual(tree["b/sub/deep"], b"changed")
+
+    def test_something_new_in_a_deleted_directory(self):
+        """It brings the directories back, with their properties."""
+        os.makedirs(self.a.path("dir/sub"))
+        self.a.write("dir/old", b"1")
+        self.sync()
+        self.a.write("dir/sub/x", b"1")
+        os.utime(self.a.path("dir"), (1, 1))
+        self.a.scanner.scan()
+        shutil.rmtree(self.b.path("dir"))
+        self.b.scanner.scan()
+        self.assertEqual(self.b.fetch_from(self.a), (3, 0, 0, 0))
+        self.assertEqual(set(self.b.tree()), {"dir", "dir/sub", "dir/sub/x"})
+        self.assertEqual(set(self.sync()), {"dir", "dir/sub", "dir/sub/x"})
+
+    def test_deletion_of_what_has_just_arrived(self):
+        """The partner must learn that its version was known."""
+        self.a.write("x", b"1")
+        self.a.write("y", b"1")
+        self.a.scanner.scan()
+        uid, record = next((u, r) for u, r in self.a.state.objects()
+                           if r.name == "x")
+        version = receiver.split_key(record.gvsn)
+        complete = receiver._Run._complete
+
+        def interrupted(run, wanted):
+            complete(run, wanted)
+            run._receiver.state.vector = []
+            raise OSError("connection lost")
+        with mock.patch.object(receiver._Run, "_complete", interrupted):
+            with self.assertRaises(OSError):
+                self.b.fetch_from(self.a)
+        self.assertFalse(receiver.covers(self.b.state.everything(), *version))
+        os.unlink(self.b.path("x"))
+        self.b.scanner.scan()
+        self.assertTrue(receiver.covers(self.b.state.everything(), *version))
+        self.a.fetch_from(self.b)
+        self.assertEqual(set(self.sync()), {"y"})
 
     def disturb(self, chance):
         """For other classes. None: the end of the random changes."""

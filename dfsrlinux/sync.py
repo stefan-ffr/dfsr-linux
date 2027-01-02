@@ -30,6 +30,7 @@ from .filestore import SambaAcls
 from .filters import Filter
 from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
+from .readonly import Guard
 from .scanner import Scanner
 
 RETRY = 10            # seconds between two attempts to reach a partner
@@ -48,7 +49,7 @@ RESTART = object()  # a reason to end: begin again with a new configuration
 log = logging.getLogger("dfsr-sync")
 # local: the config.Folder
 Found = collections.namedtuple(
-    "Found", "group folder inbound partners local filter")
+    "Found", "group folder inbound partners local filter read_only")
 
 
 def main(argv=None):
@@ -211,12 +212,9 @@ class Service:
             if s.folder_guid == guid and not s.enabled:
                 raise adconfig.NotConfigured("[%s] is disabled for this server"
                                              % folder.name)
-            if s.folder_guid == guid and s.read_only:
-                raise adconfig.NotConfigured(
-                    "[%s] is read-only for this server, which is not supported"
-                    % folder.name)
+        read_only = any(s.read_only for s in subscriptions if s.folder_guid == guid)
         return Found(found.group_guid, guid, inbound, partners, folder,
-                     Filter(same[0].files, same[0].directories))
+                     Filter(same[0].files, same[0].directories), read_only)
 
     # --- threads ---
 
@@ -233,11 +231,16 @@ class Service:
 
     def _receive(self, host, group, connection, folders):
         while True:
+            pause = RETRY
             try:
                 self._receive_from(host, group, connection, folders)
             except ERRORS as e:
-                log.warning("%s: %s", host, e)
-            time.sleep(RETRY)
+                if getattr(e, "code", None) == server.CONTENTSET_READ_ONLY:
+                    log.info("%s is read-only and has nothing for us", host)
+                    pause = MISSING_INTERVAL
+                else:
+                    log.warning("%s: %s", host, e)
+            time.sleep(pause)
 
     def _receive_from(self, host, group, connection, folders):
         """folders: {guid: (name, Receiver)}, all of them with one connection:
@@ -299,12 +302,12 @@ class Service:
                 ccache = stack.enter_context(tickets)
             yield ccache
 
-    def _further(self, host, connection, stack):
+    def _further(self, host, connection, stack, count=None):
         """More connections to the partner, closed by stack."""
         downloads = []
         try:
             with self._tickets() as ccache:
-                for _ in range(self.settings.transfers - 1):
+                for _ in range(count or self.settings.transfers - 1):
                     transport = stack.enter_context(frstrans.connect(
                         host, ccache, timeout=self.settings.timeout))
                     # Establishing the connection again would replace it
@@ -316,7 +319,58 @@ class Service:
                         host, len(downloads) + 1, e)
         return downloads
 
+    def _guard(self, folder, receiver):
+        """For read-only folders. Returns if it is not read-only any more and
+        everything is as it should be."""
+        guard = Guard(receiver)
+        pause = self.settings.scan_interval
+        while True:
+            started = time.monotonic()
+            with receiver.lock:
+                ready = receiver.state.synchronized
+            updates, failed = [], 0
+            if ready:
+                try:
+                    updates = guard.check()
+                    failed = len(updates) and self._repair(
+                        folder, receiver, updates)
+                except ERRORS as e:
+                    log.warning("%s: %s", folder.name, e)
+                    failed = 1
+            if failed:
+                pause = min(2 * pause, MISSING_INTERVAL)
+            else:
+                pause = self.settings.scan_interval
+                with receiver.lock:
+                    state = receiver.state
+                    if (ready and not updates and not guard.more
+                            and not state.former):
+                        if state.mode == "new":
+                            state.mode = "ro"
+                        elif state.mode == "back":
+                            state.mode, receiver.read_only = "", False
+                            return
+            time.sleep(max(time.monotonic() - started,
+                           0.2 if guard.more else pause))
+
+    def _repair(self, folder, receiver, updates):
+        """Return how many are still missing."""
+        for host, connection in self.config[folder.name].inbound.items():
+            with contextlib.ExitStack() as stack:
+                for download in self._further(host, connection, stack, 1):
+                    result = receiver.repair(updates, download)
+                    print("%s: %s: reverted %d, failed %d" % (
+                        folder.name, host, result.stored + result.removed,
+                        result.failed), flush=True)
+            with receiver.lock:
+                updates = receiver.state.spoiled()
+            if not updates:
+                break
+        return len(updates)
+
     def _scan(self, folder, receiver):
+        if receiver.read_only:
+            self._guard(folder, receiver)
         scanner = Scanner(receiver)
         waiting, signed = False, None
         while True:
@@ -418,6 +472,8 @@ class Service:
             print("[%s] not replicated: files %s; directories %s" % (
                 name, *(", ".join(p) or "-" for p in
                         (found.filter.files, found.filter.directories))))
+            if found.read_only:
+                print("[%s] read-only: local changes are reverted" % name)
             print("[%s] receives from: %s" % (
                 name, ", ".join(sorted(found.inbound)) or "nobody"))
             print("[%s] sends to: %s" % (name, ", ".join(sorted(
@@ -448,6 +504,7 @@ class Service:
             path = folder.path if root is not None else os.path.realpath(folder.path)
             receiver = Receiver(path, state, found.folder, acls, root)
             receiver.set_filter(found.filter)
+            receiver.set_read_only(found.read_only)
             stack.pop_all()  # open until the end of the process
         return receiver
 
@@ -499,6 +556,7 @@ class Service:
             self.receivers[name] = receiver
             partners.update(found.partners)
             offered[found.folder] = found.group, Replica(receiver)
+            offered[found.folder][1].read_only = found.read_only
         if not folders:
             raise ReceiveError("no folder can be used")
         if partners:
