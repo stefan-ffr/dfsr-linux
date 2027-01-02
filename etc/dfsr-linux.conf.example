@@ -7,7 +7,8 @@
 # dc = dc1.example.test dc2.example.test
 # partner = fs1.example.test
 # keytab = /etc/krb5.keytab
-# Seconds between two searches for local changes
+# Seconds between two searches for local changes, where the kernel cannot tell
+# about them, and in a read-only folder
 # scan interval = 10
 # Files that are received from one partner at the same time
 # transfers = 8

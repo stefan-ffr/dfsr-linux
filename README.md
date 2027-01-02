@@ -344,7 +344,11 @@ Nested mounts and Btrfs subvolumes in it are skipped with a warning.
 
 ## Known limits
 
-- Local changes are found by searching the folder every few seconds, not at once.
+- Local changes are replicated about two seconds after the file was closed. The
+  kernel tells which directories have changed; every ten minutes or less often
+  everything is searched, for what it does not tell (`mmap`). One watch for each
+  directory is needed (`fs.inotify.max_user_watches`). If there are not enough,
+  the folder is searched every few seconds (`scan interval`) instead.
 - Files are always transferred completely; there is no Remote Differential
   Compression yet. Over slow lines that matters for large files that change often.
 - The Samba share needs `oplocks = no`, see above. That makes some programs slower.

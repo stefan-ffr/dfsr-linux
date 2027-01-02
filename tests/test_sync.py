@@ -7,7 +7,7 @@ from unittest import mock
 
 from dfsrlinux import adconfig, config, sync
 from dfsrlinux.directory import DirectoryError
-from dfsrlinux.receiver import ReceiveError
+from dfsrlinux.receiver import ReceiveError, Result
 
 
 class WatchConfig(unittest.TestCase):
@@ -70,6 +70,66 @@ class ReadConfig(unittest.TestCase):
         self.assertEqual(self.read(no, "found"), {"b": "found"})
         with self.assertRaises(adconfig.NotConfigured):
             self.read(no, no)
+
+
+class Synchronize(unittest.TestCase):
+    def run_with(self, *failed):
+        service = sync.Service(None)
+        service.status = mock.Mock()
+        member, transport, slept = mock.Mock(), mock.Mock(), []
+        member.synchronize.side_effect = [
+            (Result(1, 0, 0, n), "generation") for n in failed]
+        with mock.patch.object(sync.time, "sleep", slept.append), \
+                mock.patch("builtins.print"):
+            try:
+                service._synchronize("host", transport, None, None, "a", member)
+            finally:
+                self.assertEqual(member.synchronize.call_count, len(failed))
+                self.slept, self.notify = slept, transport.notify
+
+    def test_failed_objects_are_soon_asked_for_again(self):
+        self.run_with(2, 1, 0)
+        self.assertEqual(self.slept, [1, 2])
+        self.notify.assert_called_once()
+
+    def test_gives_the_other_folders_a_turn(self):
+        with self.assertRaisesRegex(ReceiveError, "incomplete"):
+            self.run_with(*[1] * (len(sync.SOON) + 1))
+        self.notify.assert_not_called()
+
+
+class Scan(unittest.TestCase):
+    def test_looks_at_everything_first_and_from_time_to_time(self):
+        service = sync.Service(None)
+        service.status, clock = mock.Mock(), [0]
+        service.settings = mock.Mock(scan_interval=10)
+        member, scanner = mock.MagicMock(read_only=False), mock.Mock()
+        scanner.more = scanner.failed = False
+        events, calls = [True, False, True] + [False] * 200, []
+
+        def wait(timeout):
+            happened = events.pop(0)
+            clock[0] += 0 if happened else timeout
+            return happened
+
+        def scan(partly):
+            calls.append((partly, clock[0]))
+            if len(calls) == 4:
+                raise KeyboardInterrupt
+            return 0
+        scanner.wait, scanner.scan = wait, scan
+
+        def sleep(seconds):
+            clock[0] += seconds
+        with mock.patch.object(sync, "Scanner", return_value=scanner), \
+                mock.patch.object(sync.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(sync.time, "sleep", sleep), \
+                self.assertRaises(KeyboardInterrupt):
+            service._scan(mock.Mock(), member)
+        self.assertEqual([partly for partly, _ in calls],
+                         [False, True, True, False])
+        self.assertLess(calls[1][1], 3)
+        self.assertGreaterEqual(calls[3][1], sync.EVERYTHING)
 
 
 class OpenBelow(unittest.TestCase):

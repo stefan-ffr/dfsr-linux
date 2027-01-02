@@ -231,6 +231,7 @@ class State:
         self.path = path
         self.settle_first = lambda: None  # set by Receiver
         # Receiver.lock serializes access from different threads.
+        self.touched = None  # for the scanner: directories with changed records
         self._db = sqlite3.connect(path, isolation_level=None,
                                    check_same_thread=False)
         self._db.executescript("""
@@ -362,6 +363,13 @@ class State:
         return [(split_key(uid), Record(split_key(above), *rest))
                 for uid, above, *rest in rows]
 
+    def content(self, parent):
+        """Everything that should be in this directory: [(uid, Record)]"""
+        rows = self._db.execute("SELECT uid, %s FROM objects WHERE parent = ? "
+                                "AND state = ?" % COLUMNS, (key(parent), PRESENT))
+        return [(split_key(uid), Record(split_key(above), *rest))
+                for uid, above, *rest in rows]
+
     def children(self, parent):
         rows = self._db.execute("SELECT uid FROM objects WHERE parent = ? "
                                 "AND state = ?", (key(parent), PRESENT))
@@ -478,6 +486,14 @@ class State:
         self._db.execute("COMMIT")
 
     def put(self, update, state):
+        if self.touched is not None:
+            old = self.get(update.uid)
+            if old and old.state == PRESENT:
+                self.touched.add(old.parent)
+                if old.directory and state != PRESENT:
+                    self.touched.add(update.uid)
+            if state == PRESENT:
+                self.touched.add(update.parent)
         self._db.execute(
             "INSERT OR REPLACE INTO objects (uid, parent, name, directory, "
             "state, gvsn, ord, raw, folded, origin, number, present) "
@@ -489,6 +505,7 @@ class State:
 
     def skip(self, uids, filter=None):
         """Forget that these objects are stored here. Nobody is told."""
+        self._touch_all()
         self._db.execute("BEGIN IMMEDIATE")
         try:
             if filter is not None:
@@ -585,7 +602,12 @@ class State:
             "SELECT raw FROM objects WHERE ord = ? AND state = ? "
             "AND raw IS NOT NULL", (INCOMPLETE, PRESENT))]
 
+    def _touch_all(self):
+        if self.touched is not None:
+            self.touched.add(None)
+
     def forget_former(self, uids):
+        self._touch_all()
         self._db.execute("BEGIN IMMEDIATE")
         try:
             self._db.executemany("DELETE FROM objects WHERE uid = ?",

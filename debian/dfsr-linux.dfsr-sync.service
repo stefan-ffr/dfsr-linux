@@ -6,6 +6,8 @@ After=network-online.target smbd.service samba-ad-dc.service winbind.service
 ConditionPathExists=/etc/dfsr-linux/dfsr-linux.conf
 
 [Service]
+# Many threads, each would get its own heap
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/sbin/dfsr-sync
 # Read the configuration in AD now, not in a few minutes
 ExecReload=/bin/kill -HUP $MAINPID

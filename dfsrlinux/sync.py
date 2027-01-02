@@ -31,7 +31,7 @@ from .filters import Filter
 from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
 from .readonly import Guard
-from .scanner import Scanner
+from .scanner import SETTLE, Scanner
 from .status import Status
 
 RETRY = 10            # seconds between two attempts to reach a partner
@@ -41,6 +41,9 @@ UNKNOWN_DELAY = 10  # from an unknown partner to a look into AD
 SIGN_INTERVAL = 15 * 86400  # between two signs of life, as on Windows
 CLEAN_INTERVAL = 600  # seconds between two looks at old conflicts
 EXPIRE_INTERVAL = 86400
+EVERYTHING = 600  # at least this long between two looks at everything
+UNREADABLE = 60   # the same if something could not be read
+SOON = 1, 2, 4, 8, 16  # seconds before asking again for what has failed
 TOMBSTONE_LIFE = 60 * 86400  # how long deletions are remembered, as on Windows
 MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
@@ -292,6 +295,22 @@ class Service:
 
     def _synchronize(self, host, transport, connection, guid, name, receiver):
         """Return the number of the request for the next change."""
+        # Usually a file was renamed, deleted or opened at the partner in the
+        # meantime. That must not hold up everything else for long.
+        for pause in (*SOON, None):
+            failed, generation = self._synchronize_once(
+                host, transport, connection, name, receiver)
+            if not failed or pause is None:
+                break
+            log.info("%s: %s: %d objects failed, trying again", host, name, failed)
+            time.sleep(pause)
+        if failed:
+            raise ReceiveError("%s is incomplete, trying again" % name)
+        self.status.partner(name, host, "current", last=int(time.time()),
+                            error=None)
+        return transport.notify(connection, guid, generation)
+
+    def _synchronize_once(self, host, transport, connection, name, receiver):
         self.status.partner(name, host, "working")
         with contextlib.ExitStack() as further:
             result, generation = receiver.synchronize(
@@ -302,11 +321,7 @@ class Service:
                   % (name, host, *result), flush=True)
             self.status.partner(name, host, changed=int(time.time()),
                                 stored=result.stored, removed=result.removed)
-        if result.failed:
-            raise ReceiveError("%s is incomplete, trying again" % name)
-        self.status.partner(name, host, "current", last=int(time.time()),
-                            error=None)
-        return transport.notify(connection, guid, generation)
+        return result.failed, generation
 
     @contextlib.contextmanager
     def _tickets(self):
@@ -388,18 +403,31 @@ class Service:
         if receiver.read_only:
             self._guard(folder, receiver)
         scanner = Scanner(receiver)
-        waiting, signed = False, None
+        try:
+            scanner.watch()
+        except OSError as e:
+            log.warning("%s: changes are only found by searching everything: %s",
+                        folder.name, e)
+        waiting, signed, complete = False, None, 0  # when to look at everything
         while True:
             with receiver.lock:  # the threads share one database connection
                 ready = receiver.state.synchronized or folder.primary
             started = time.monotonic()
+            failed = not ready
             if ready:
                 try:
-                    count = scanner.scan()
+                    partly = scanner.watching and started < complete
+                    count = scanner.scan(partly)
+                    ended = time.monotonic()
+                    if not partly:
+                        complete = ended + max(EVERYTHING, 30 * (ended - started))
+                    if scanner.failed:
+                        complete = min(complete, ended + UNREADABLE)
                     self.status.folder(
                         folder.name, scanned=int(time.time()), waiting=False,
                         **({"changed": int(time.time())} if count else {}))
                 except ReceiveError as e:
+                    failed = True
                     log.warning("%s: no search for local changes: %s", folder.name, e)
                 else:
                     if count:
@@ -417,8 +445,18 @@ class Service:
                 log.warning("%s: waiting for the first complete copy from a "
                             "partner", folder.name)
             # Nothing can be received during a search, so that gets its time, too.
-            time.sleep(max(time.monotonic() - started, 0.2 if scanner.more
-                           else self.settings.scan_interval))
+            pause = time.monotonic() - started
+            if scanner.more:
+                time.sleep(max(pause, 0.2))
+            elif failed or not scanner.watching:
+                time.sleep(max(pause, self.settings.scan_interval))
+            else:
+                time.sleep(pause)
+                while time.monotonic() < complete:
+                    if scanner.wait(self.settings.scan_interval):
+                        # Files are left alone until they are that old.
+                        time.sleep(SETTLE / 10 ** 9 + .1)
+                        break
 
     def _expire(self, folders):
         """Or the state and the searches would grow forever."""
@@ -629,7 +667,8 @@ class Service:
             if not receiver.lock.acquire(timeout=max(0, end - time.monotonic())):
                 log.warning("stopped in the middle of a transfer")
         if reason is None:
-            return 0
+            sys.stdout.flush()
+            os._exit(0)  # Python would complain about threads that are printing
         if reason is RESTART:  # locks and connections end with this program
             sys.stdout.flush()
             os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
