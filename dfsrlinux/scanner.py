@@ -240,10 +240,8 @@ class Scanner:
         self._list(receiver._root_fd, None, os.fstat(receiver._root_fd).st_dev,
                    entries, blocked)
         known = {}
-        for uid, record in state.objects():
-            if uid == receiver.root_uid or not record.raw:
-                continue
-            if record.state == PRESENT:
+        for uid, record in state.objects(PRESENT):
+            if uid != receiver.root_uid and record.raw:
                 known[uid] = record
         # After an interruption objects can wait in the staging directory. They
         # are not deleted, and the receiver takes care of them. It may need the

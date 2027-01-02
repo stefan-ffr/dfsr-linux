@@ -773,6 +773,26 @@ class TwoWay(unittest.TestCase):
             self.b.fetch_from(self.a)
         self.assertEqual(announced, [[update.gvsn_version]])
 
+    def test_old_deletions_are_forgotten(self):
+        self.a.write("stays", b"1")
+        os.mkdir(self.a.path("d"))
+        self.a.write("d/gone", b"2")
+        self.sync()
+        shutil.rmtree(self.a.path("d"))
+        self.b.receiver.give_sign()
+        self.assertEqual(self.sync(), {"stays": b"1"})
+        signs = sum(receiver.is_sign(receiver.unpack(r.raw)) for _, r in
+                    self.a.state.objects(receiver.GONE) if r.raw)
+        now = receiver.to_filetime(time.time_ns())
+        for member in self.a, self.b:
+            self.assertEqual(member.state.expire(now - 10 ** 10), 0)
+            self.assertEqual(member.state.expire(now + 10 ** 10), 2)
+            self.assertEqual(member.scanner.scan(), 0)
+        self.assertEqual(sum(1 for _, r in self.a.state.objects(receiver.GONE)
+                             if r.raw), signs)
+        self.a.write("d", b"new")
+        self.assertEqual(self.sync(), {"stays": b"1", "d": b"new"})
+
     def test_killed_during_the_first_copy(self):
         self.a.write("file", b"content")
         self.a.scanner.scan()

@@ -48,6 +48,7 @@ GONE, PRESENT, SKIPPED = 0, 1, 2
 MAX_DEPTH = 400
 MANY = 16        # files that are worth further connections
 NEWS_INTERVAL = 10  # seconds between looks for newer changes in a long run
+IN_USE = 32  # ERROR_SHARING_VIOLATION: somebody writes to it
 INCOMPLETE = ""  # order of an object that has to be fetched again
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -594,6 +595,24 @@ class State:
             self._db.execute("ROLLBACK")
             raise
         self._db.execute("COMMIT")
+
+    def expire(self, before):
+        """Forget what was deleted before this FILETIME; return how many. Who was
+        away for longer does not learn about it any more, as on Windows. Signs of
+        life stay, and directories that somebody has put something into."""
+        old = [(uid,) for uid, raw in self._db.execute(
+            "SELECT uid, raw FROM objects AS o WHERE state = ? AND ord != ? "
+            "AND raw IS NOT NULL AND uid NOT LIKE '%-2' AND NOT EXISTS "
+            "(SELECT 1 FROM objects WHERE parent = o.uid AND state != ?)",
+            (GONE, INCOMPLETE, GONE)) if unpack(raw).clock < before]
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.executemany("DELETE FROM objects WHERE uid = ?", old)
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+        return len(old)
 
     def put_gone(self, update):
         """If a power failure undoes this, the scanner finds the deletion."""
@@ -1627,7 +1646,11 @@ class Receiver:
                         skipped += 1
                     except (OSError, ValueError, ReceiveError,
                             frstrans.FrsError) as e:
-                        log.error("failed %s: %s", update.name, e)
+                        if getattr(e, "code", None) == IN_USE:
+                            log.info("%s is in use at the partner, trying again "
+                                     "later", update.name)
+                        else:
+                            log.error("failed %s: %s", update.name, e)
                         failed.append(update.uid)
                     else:
                         log.info("stored %s", update.name)

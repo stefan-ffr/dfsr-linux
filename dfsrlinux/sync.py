@@ -26,7 +26,7 @@ from . import adconfig, config, dcerpc, frstrans, rpcserver, server
 from .directory import (
     Directory, DirectoryError, DomainControllers, load_smb_conf,
     ticket_cache)
-from .filestore import SambaAcls
+from .filestore import SambaAcls, to_filetime
 from .filters import Filter
 from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
@@ -40,6 +40,8 @@ WAITING_INTERVAL = 60  # as long as there is nothing to do
 UNKNOWN_DELAY = 10  # from an unknown partner to a look into AD
 SIGN_INTERVAL = 15 * 86400  # between two signs of life, as on Windows
 CLEAN_INTERVAL = 600  # seconds between two looks at old conflicts
+EXPIRE_INTERVAL = 86400
+TOMBSTONE_LIFE = 60 * 86400  # how long deletions are remembered, as on Windows
 MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
 ERRORS = (DirectoryError, ReceiveError, frstrans.FrsError, RuntimeError,
@@ -418,8 +420,25 @@ class Service:
             time.sleep(max(time.monotonic() - started, 0.2 if scanner.more
                            else self.settings.scan_interval))
 
+    def _expire(self, folders):
+        """Or the state and the searches would grow forever."""
+        before = to_filetime(time.time_ns() - TOMBSTONE_LIFE * 10 ** 9)
+        for folder in folders:
+            receiver = self.receivers[folder.name]
+            with receiver.lock:
+                count = receiver.state.expire(before)
+            if count:
+                log.info("%s: %d old deletions forgotten", folder.name, count)
+
     def _clean(self, folders):
+        expired = None
         while True:
+            if expired is None or time.monotonic() - expired > EXPIRE_INTERVAL:
+                expired = time.monotonic()
+                try:
+                    self._expire(folders)
+                except ERRORS as e:
+                    log.warning("cannot forget old deletions: %s", e)
             for folder in folders:
                 try:
                     count = self.receivers[folder.name].clean_foreign(
