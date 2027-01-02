@@ -100,7 +100,8 @@ async function load(what, quiet) {
 
 /* Change something, then read again what it belongs to. */
 async function change(title, command, args) {
-  const entry = { title, when: Date.now() / 1000, lines: [], failed: false };
+  const what = /namespace|server|target/.test(command) ? "namespaces" : "groups";
+  const entry = { title, what, when: Date.now() / 1000, lines: [], failed: false };
   try {
     const answer = await call(command, args);
     entry.lines = answer.done || [];
@@ -112,7 +113,6 @@ async function change(title, command, args) {
   } finally {
     if (state.session) {
       state.history.unshift(entry);
-      const what = /namespace|server|target/.test(command) ? "namespaces" : "groups";
       await load(what, true);
     }
   }
@@ -901,7 +901,8 @@ function historyView() {
       h("time", {}, time(e.when)), h("div", {}, h("strong", {}, e.title),
         e.failed && [" ", badge("bad", t("partner.error"))],
         e.lines.length ? h("pre", {}, e.lines.filter(Boolean).join("\n"))
-          : h("small", {}, t("nothingToDo"))))))
+          // Only the commands for groups can be repeated without an effect.
+          : h("small", {}, t(e.what === "groups" ? "nothingToDo" : "done"))))))
       : h("p", { class: "empty" }, t("historyEmpty")));
 }
 
