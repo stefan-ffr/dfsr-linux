@@ -275,13 +275,19 @@ class Scanner:
             self._receiver.changed()
         return count
 
+    def _check_root(self):
+        """Otherwise everything would count as deleted, or changes would go to a
+        directory that nobody sees."""
+        receiver = self._receiver
+        if not os.path.samestat(os.stat(receiver.root),
+                                os.fstat(receiver._root_fd)):
+            raise ReceiveError("%s was replaced" % receiver.root)
+
     def _compare(self):
         """Return (entries, blocked, known, staged, missing). known: {uid:
         Record} of all objects that should be here, missing: a part of it."""
         receiver, state = self._receiver, self._state
-        if not os.path.samestat(os.stat(receiver.root),
-                                os.fstat(receiver._root_fd)):
-            raise ReceiveError("%s was replaced" % receiver.root)
+        self._check_root()
         entries, blocked = [], []
         self._list(receiver._root_fd, None, os.fstat(receiver._root_fd).st_dev,
                    entries, blocked)
@@ -463,6 +469,8 @@ class Scanner:
     def _scan(self, partly=False):
         receiver, state = self._receiver, self._state
         started = time.monotonic()
+        if partly:
+            self._check_root()  # _compare() does it, too
         dirty = self._take() if self._watcher else None
         found = None
         if partly and dirty is not None:

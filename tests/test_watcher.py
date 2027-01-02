@@ -182,6 +182,19 @@ class Partly(unittest.TestCase):
         self.assertEqual(self.scan(), 1)
         self.assertEqual(self.uids()["top"], before["top"])
 
+    def test_replaced_root(self):
+        before = self.fill()
+        aside = self.a.root + ".aside"
+        os.rename(self.a.root, aside)
+        os.mkdir(self.a.root)
+        shutil.rmtree(os.path.join(aside, "one"))
+        for _ in range(2):  # with and without changed directories
+            with self.assertRaisesRegex(receiver.ReceiveError, "was replaced"):
+                self.scanner._scan(True)
+        self.assertEqual(self.uids(), before)
+        shutil.rmtree(self.a.root)
+        os.rename(aside, self.a.root)
+
     def test_lost_events(self):
         self.fill()
         self.a.write("one/two/b", b"new")
