@@ -673,9 +673,15 @@ class TwoWay(unittest.TestCase):
             self.assertFalse(self.a.scanner.more)
         self.sync()
 
-    def test_object_is_on_disk_before_the_state_knows_it(self):
+    def test_replaced_object_is_on_disk_before_the_state_knows_it(self):
         self.a.write("file", b"x")
+        self.sync()
+        os.unlink(self.a.path("file"))
+        self.sync()
         os.mkdir(self.a.path("dir"))
+        self.a.write("moved", b"y")
+        self.sync()
+        os.rename(self.a.path("moved"), self.a.path("dir/moved"))
         self.a.scanner.scan()
         steps, target = [], self.b.receiver
         sync, put = os.fsync, target.state.put
@@ -689,11 +695,61 @@ class TwoWay(unittest.TestCase):
             put(*args)
         with mock.patch.object(os, "fsync", spy), \
                 mock.patch.object(target.state, "put", put_spy):
-            self.assertEqual(self.b.fetch_from(self.a), (2, 0, 0, 0))
+            self.assertEqual(self.b.fetch_from(self.a), (1, 0, 0, 0))
         # The second put only adds what is known after the final rename.
-        self.assertEqual([s for s in steps if s != "other"][:6],
-                         ["sync", "put", "put"] * 2)
-        self.assertGreaterEqual(steps.count("other"), 2)
+        self.assertEqual([s for s in steps if s != "other"],
+                         ["sync", "put", "put"])
+        self.assertEqual(steps[0], "other")
+
+    def test_power_failure_during_the_first_copy(self):
+        """Neither the files nor the last part of the state are on disk yet."""
+        for name in "ok", "ok/file", "lost", "lost/file":
+            if name.endswith("file"):
+                self.a.write(name, name.encode() * 9)
+            else:
+                os.mkdir(self.a.path(name))
+        for name in "gone", "short", "unknown", "changed":
+            self.a.write(name, name.encode() * 9)
+        self.a.scanner.scan()
+        tree = self.a.tree()
+        target = self.b.receiver
+        stop = mock.Mock(side_effect=OSError("power failure"))
+        with mock.patch.object(receiver, "sync_file_system", stop), \
+                self.assertRaises(OSError):
+            self.b.fetch_from(self.a)
+        self.assertEqual(self.b.tree(), tree)
+        self.b.write("changed", b"by a user")
+        os.utime(self.b.path("changed"), (5, 5))
+        self.b.scanner.scan()
+        os.unlink(self.b.path("gone"))
+        shutil.rmtree(self.b.path("lost"))
+        self.b.write("short", b"")
+        self.b.write("unknown", b"unk")
+        with self.b.state._db as db:
+            db.execute("DELETE FROM objects WHERE name = 'unknown'")
+        with mock.patch.object(receiver, "running_system", lambda: "another"):
+            again = receiver.Receiver(self.b.root, self.b.state, self.b.folder)
+        self.addCleanup(target.close)
+        self.b.receiver = self.b.replica._receiver = again
+        self.b.scanner = scanner.Scanner(again)
+        self.b.scanner.scan()
+        self.assertFalse(self.a.fetch_from(self.b).failed)
+        self.assertFalse(self.b.fetch_from(self.a).failed)
+        tree["changed"] = b"by a user"
+        self.assertEqual(self.sync(), tree)
+
+    def test_killed_during_the_first_copy(self):
+        self.a.write("file", b"content")
+        self.a.scanner.scan()
+        with mock.patch.object(receiver, "sync_file_system",
+                               side_effect=OSError("killed")), \
+                self.assertRaises(OSError):
+            self.b.fetch_from(self.a)
+        again = receiver.Receiver(self.b.root, self.b.state, self.b.folder)
+        self.addCleanup(again.close)
+        self.assertEqual(self.b.state._db.execute(
+            "SELECT * FROM arriving").fetchall(), [])
+        self.assertEqual(self.sync(), {"file": b"content"})
 
     def test_directories_moved_into_each_other(self):
         for name in "x", "y":

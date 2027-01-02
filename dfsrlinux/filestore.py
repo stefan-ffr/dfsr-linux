@@ -22,6 +22,16 @@ EPOCH = 116444736000000000  # 1970 as FILETIME
 SELF_RELATIVE = 0x8000
 
 
+def listing(fd):
+    """The names in an open directory, as of now. Btrfs shows what was there
+    when the descriptor was opened, so a new one is needed each time."""
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        return os.listdir(fd)
+    finally:
+        os.close(fd)
+
+
 class Unsupported(Exception):
     """This object cannot be stored here; retrying does not help."""
 
@@ -307,7 +317,9 @@ class ObjectWriter:
 
     # --- after everything was received ---
 
-    def finish(self):
+    def finish(self, durable=True):
+        """Without durable the caller has to take care of it, see
+        Receiver._settle()."""
         self._finish_stream()
         meta = self._meta
         if meta is None:
@@ -328,7 +340,8 @@ class ObjectWriter:
         attributes |= DIRECTORY if self._directory else 0
         self._xattr("user.DOSATTRIB", dos_attributes(attributes, meta.created))
         os.utime(self._fd, ns=self.times)
-        os.fsync(self._fd)
+        if durable:
+            os.fsync(self._fd)
 
     @property
     def identity(self):

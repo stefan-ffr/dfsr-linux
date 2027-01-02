@@ -18,6 +18,7 @@ skips what is already in place.
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import errno
 import functools
 import logging
@@ -32,7 +33,7 @@ import time
 from uuid import UUID, uuid4
 
 from . import frstrans, marshal, ndr, xpress
-from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
+from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported, listing,
                         metadata_digest, to_filetime)
 from .filters import Filter
 
@@ -49,6 +50,10 @@ MANY = 16        # files that are worth further connections
 NEWS_INTERVAL = 10  # seconds between looks for newer changes in a long run
 INCOMPLETE = ""  # order of an object that has to be fetched again
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+SETTLE_INTERVAL = 5  # seconds until something new is durable, see _settle()
+PORTION = 1000  # objects that are announced at the same time, see State
+_libc = ctypes.CDLL(None, use_errno=True)
 
 log = logging.getLogger("dfsr-receive")
 # raw: the FRS_UPDATE. seen: fingerprint of the file as it was replicated.
@@ -200,6 +205,20 @@ def _position(update):
             int(bool(update.present)))
 
 
+def running_system():
+    """Changes with every start of the machine or the container."""
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        boot = f.read().strip()
+    with open("/proc/1/stat", "rb") as f:
+        return "%s %d" % (boot, int(f.read().rpartition(b")")[2].split()[19]))
+
+
+def sync_file_system(fd):
+    if _libc.syncfs(fd):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 class State:
     """What is in the directory, and which versions are known."""
 
@@ -219,6 +238,7 @@ class State:
             CREATE TABLE IF NOT EXISTS times (
                 uid TEXT PRIMARY KEY, accessed INT, written INT);
             CREATE TABLE IF NOT EXISTS info (name TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS arriving (uid TEXT PRIMARY KEY, raw BLOB);
         """)
         if self._info("format") == "1":
             # Without the vector everything is listed and filled in again.
@@ -360,6 +380,56 @@ class State:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+
+    def announce(self, updates):
+        """These new objects are going to be stored, not durable until settle()."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._remember("running", running_system())
+            self._db.executemany("INSERT OR REPLACE INTO arriving VALUES (?, ?)",
+                                 [(key(u.uid), pack(u)) for u in updates])
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
+    def settle(self, uids=None):
+        """These are on disk now, or all of them."""
+        self._db.execute("BEGIN IMMEDIATE")
+        if uids is None:
+            self._db.execute("DELETE FROM arriving")
+        else:
+            self._db.executemany("DELETE FROM arriving WHERE uid = ?",
+                                 [(key(uid),) for uid in uids])
+        self._db.execute("COMMIT")
+
+    def recover(self):
+        """After a power failure, objects that were arriving can be missing or
+        incomplete, and the state may not know them. Mark them as incomplete, or
+        the scanner would report the deletion, or a damaged file as a new one.
+        Return how many, or None if the system has been running all the time."""
+        rows = self._db.execute("SELECT raw FROM arriving").fetchall()
+        if not rows or self._info("running") == running_system():
+            return None
+        count = 0
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            for raw, in rows:
+                update = unpack(raw)
+                record = self.get(update.uid)
+                if record is None or (
+                        record.state == PRESENT and record.gvsn
+                        == key((update.gvsn_db, update.gvsn_version))):
+                    if record is None:
+                        self.put(update, PRESENT)
+                    self._db.execute("UPDATE objects SET ord = ? WHERE uid = ?",
+                                     (INCOMPLETE, key(update.uid)))
+                    count += 1
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+        return count
 
     @contextlib.contextmanager
     def _not_durable(self):
@@ -589,6 +659,10 @@ class Receiver:
         self._partner = None           # version vector of the partner
         self._connection = None        # with this partner
         self._unsynced = set()         # directories with new names
+        self._coming = []              # new objects, the next one is the last
+        self._announced = set()        # some of them, see State.announce()
+        self._pending = set()          # those that are here, see _settle()
+        self._settle_at = 0            # time
         state.bind(folder, self.root)
         # Users may be able to rename things in root, so both directories are
         # opened once and never looked up by path again.
@@ -600,9 +674,14 @@ class Receiver:
             raise ReceiveError("%s is not the directory the state file belongs "
                                "to: %s is missing" % (root, STAGING))
         self._staging_fd = self._private_directory(STAGING, self._root_fd)
-        for name in os.listdir(self._staging_fd):
+        for name in listing(self._staging_fd):
             if name.endswith(".new"):
                 self._discard(name)
+        count = state.recover()
+        if count:
+            log.warning("after a power failure, %d objects are fetched again",
+                        count)
+        self._settle()
 
     def close(self):
         os.close(self._staging_fd)
@@ -732,7 +811,7 @@ class Receiver:
     def staged(self):
         """UIDs that wait in the staging directory, after an interruption."""
         found = set()
-        for name in os.listdir(self._staging_fd):
+        for name in listing(self._staging_fd):
             with contextlib.suppress(ValueError):
                 found.add(split_key(name))
         return found
@@ -886,7 +965,7 @@ class Receiver:
         foreign = self._private_directory(FOREIGN, self._staging_fd)
         try:
             entries = []
-            for name in os.listdir(foreign):
+            for name in listing(foreign):
                 try:
                     # Moving the object into its directory has set this time.
                     changed = os.stat(name, dir_fd=foreign,
@@ -918,15 +997,15 @@ class Receiver:
         except UnicodeEncodeError as e:
             raise Unsupported("name is not valid Unicode") from e
 
-    def _fetch(self, downloads, update, name, dir_fd):
+    def _fetch(self, downloads, update, name, dir_fd, durable=True):
         """Write the object and return its identity. Uses a free download."""
         download = downloads.get()
         try:
-            return self._receive(download, update, name, dir_fd)
+            return self._receive(download, update, name, dir_fd, durable)
         finally:
             downloads.put(download)
 
-    def _receive(self, download, update, name, dir_fd):
+    def _receive(self, download, update, name, dir_fd, durable):
         # The partner does not know a version that _break_cycle() has made.
         update = self._offered.get(update.uid, update)
         current, chunks = download(update)
@@ -945,7 +1024,7 @@ class Receiver:
                 # is only renamed, although it stores permissions differently.
                 # The connection protects the data, parse() its completeness.
                 log.warning("%s: hash differs from the announced one", update.name)
-            writer.finish()
+            writer.finish(durable)
             if update.is_directory:
                 self.state.put_times(update.uid, writer.times)
             return writer.identity
@@ -973,7 +1052,8 @@ class Receiver:
             if update.is_directory or update.attributes & REPARSE_POINT:
                 return update, None
             return update, pool.submit(self._fetch, downloads, update,
-                                       key(update.uid) + ".new", self._staging_fd)
+                                       key(update.uid) + ".new", self._staging_fd,
+                                       self.state.get(update.uid) is not None)
 
         def finish(update, future):
             if future and not future.cancel():
@@ -1024,6 +1104,9 @@ class Receiver:
         staged = key(update.uid)
         new = staged + ".new"
         old = self.state.get(update.uid)
+        if self._pending and (update.uid in self._pending
+                              or old and update.parent in self._pending):
+            self._settle()
         parent = self._directory_fd(update.parent)
         try:
             in_place = (old is not None and old.state == PRESENT
@@ -1040,7 +1123,8 @@ class Receiver:
                 if update.is_directory:
                     os.mkdir(new, 0o700, dir_fd=staging)
                 self._written = (fetched.result() if fetched else
-                                 self._fetch(downloads, update, new, staging))
+                                 self._fetch(downloads, update, new, staging,
+                                             durable=old is not None))
                 if in_place:
                     if self._lost(old, name=update.name, parent=parent):
                         self._keep_copy(update.name, parent)
@@ -1049,12 +1133,20 @@ class Receiver:
                     os.fsync(parent)
                     return False
                 os.rename(new, staged, src_dir_fd=staging, dst_dir_fd=staging)
+            if old is None and update.uid not in self._announced:
+                self._announce(update)
             if self._exists(update.name, parent):
                 self._keep_foreign(update.name, parent)
             # The state must not survive a power failure without the object,
             # or the scanner would report it as deleted.
-            os.fsync(staging)
-            self.state.put(update, PRESENT)
+            if old is None:
+                if not self._pending:
+                    self._settle_at = time.monotonic() + self._settle_interval
+                self._pending.add(update.uid)
+                self.state.installed(update, None, durable=False)
+            else:
+                os.fsync(staging)
+                self.state.put(update, PRESENT)
             os.rename(staged, update.name, src_dir_fd=staging, dst_dir_fd=parent)
             # If a power failure undoes this, the object is found in staging and
             # fetched again, until _synchronize() stores the version vector.
@@ -1138,7 +1230,7 @@ class Receiver:
                 raise
         else:
             try:
-                for name in os.listdir(fd):
+                for name in listing(fd):
                     self._keep_foreign(name, fd)
             finally:
                 os.close(fd)
@@ -1153,7 +1245,31 @@ class Receiver:
         else:
             self._remove(uid)
 
+    def _announce(self, update):
+        batch = [update]
+        while self._coming and len(batch) < PORTION:
+            coming = self._coming.pop()
+            if coming.uid != update.uid and coming.uid not in self._announced:
+                batch.append(coming)
+        self.state.announce(batch)
+        self._announced.update(u.uid for u in batch)
+
+    def _settle(self):
+        """Make everything durable that was received for the first time. Doing
+        this for many objects at once is a lot faster than for each of them.
+        Until then the state remembers them, see State.recover()."""
+        started = time.monotonic()
+        sync_file_system(self._root_fd)
+        self.state.settle(self._pending if self._announced else None)
+        self._announced -= self._pending
+        self._pending.clear()
+        self._unsynced.clear()
+        self._settle_interval = max(SETTLE_INTERVAL,
+                                    5 * (time.monotonic() - started))
+
     def _sync_directories(self):
+        if self._pending:
+            self._settle()
         while self._unsynced:
             uid = next(iter(self._unsynced))
             with contextlib.suppress(ReceiveError, FileNotFoundError,
@@ -1295,7 +1411,7 @@ class Receiver:
             if not stat.S_ISDIR(os.fstat(fd).st_mode):
                 return False
             names = {self.state.get(c).name for c in self.state.children(uid)}
-            for entry in set(os.listdir(fd)) - names:
+            for entry in set(listing(fd)) - names:
                 info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
                 directory = stat.S_ISDIR(info.st_mode)
                 if ((directory or stat.S_ISREG(info.st_mode))
@@ -1440,6 +1556,7 @@ class Receiver:
             # Changes of what users have here already before new objects, and
             # the latest first: a large copy may have begun long ago.
             ready.sort(key=lambda x: (x.uid in new, -x.clock))
+            self._coming = [x for x in reversed(ready) if x.uid in new]
             with contextlib.closing(self._ahead(ready, downloads)) as ahead:
                 for update, fetched in ahead:
                     del live[update.uid]
@@ -1506,8 +1623,21 @@ class Receiver:
                         log.info("stored %s", update.name)
                         if hidden:
                             self.returned.add(update.uid)
-                        self.state.installed(update, self._look(update),
-                                             durable=not recorded)
+                        record = records.get(update.uid)
+                        if (record and record.state == SKIPPED
+                                and update.gvsn_db == self.state.db
+                                and record.gvsn == key((update.gvsn_db,
+                                                        update.gvsn_version))):
+                            # Nobody was told about our version while a filter
+                            # matched, and nobody would ask for it any more.
+                            version = self.state.version + 1
+                            update = self.mint(update, version)
+                            self.state.commit([(update, PRESENT, None)], version)
+                            recorded = False
+                        self.state.installed(
+                            update, self._look(update), durable=not recorded)
+                        if self._pending and time.monotonic() > self._settle_at:
+                            self._settle()
                         stored += 1
         if live and self._stop:
             # The times of directories and what was deleted have to wait, too.
@@ -1924,6 +2054,7 @@ class _Run:
             with receiver._receiving, receiver.lock:
                 if receiver._runs == 1:
                     receiver._put_back(complete=False)
+                receiver._sync_directories()
         else:
             with receiver._receiving, receiver.lock:
                 if receiver._runs == 1:
@@ -1931,6 +2062,9 @@ class _Run:
                 if receiver.state.former:
                     receiver._end_former(self._vector)
                 receiver._sync_directories()
+                if receiver._announced and receiver._runs == 1:
+                    receiver.state.settle()  # the rest was not needed
+                    receiver._announced.clear()
                 receiver.state.vector = union(receiver.state.vector,
                                               self._vector)
                 receiver.state.set_listed(self._connection)

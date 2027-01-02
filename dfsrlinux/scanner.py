@@ -12,7 +12,7 @@ import stat
 import time
 
 from . import frstrans
-from .filestore import ObjectReader
+from .filestore import ObjectReader, listing
 from .receiver import (DIRECTORY_FLAGS, FENCE, GONE, INCOMPLETE, PRESENT, STAGING,
                        ReceiveError, fingerprint, fold, same, unpack)
 
@@ -74,7 +74,7 @@ class Scanner:
         """Collect everything below fd. blocked: directories whose content
         could not be read; nothing in there counts as deleted."""
         names = {}
-        for name in sorted(os.listdir(fd)):
+        for name in sorted(listing(fd)):
             if parent is None and name == STAGING:
                 continue
             try:
@@ -309,8 +309,8 @@ class Scanner:
         # with entries it believes to exist.
         for uid, record in sorted(missing.items(), reverse=True,
                                   key=lambda item: self._depth(item[0], known)):
-            if self._below(uid, hidden, known):
-                continue
+            if self._below(uid, hidden, known) or record.order == INCOMPLETE:
+                continue  # the latter will be fetched again
             version += 1
             old = unpack(record.raw)
             log.info("deleted %s", old.name)
