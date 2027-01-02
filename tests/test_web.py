@@ -129,7 +129,8 @@ class Web(Base):
                 continue  # refused before everything was sent
             self.assertEqual(code, 400, body[:40])
         for body in ({}, {"user": "a"}, {"user": "a", "password": 1},
-                     {"user": " ", "password": "right"}):
+                     {"user": " ", "password": "right"},
+                     {"user": "ad\u200bmin", "password": "right"}):
             self.assertEqual(self.post("/api/login", body)[0], 401)
 
     def test_wrong_password_says_nothing_more(self):
@@ -154,7 +155,8 @@ class Web(Base):
     def test_limits_cannot_be_avoided(self):
         name = ("account", "admin")
         for user in "admin", "ADMIN ", "X\\Ädmin", "\uff41dmin@other.test":
-            self.assertEqual(web.limits(user, "::1"), {name: web.FAILURES})
+            self.assertEqual(next(iter(web.limits(user, "::1").items())),
+                             (name, web.FAILURES))
         for first, second in (("2001:db8::1", "2001:db8::2:3:4:5"),
                               ("192.0.2.1", "::ffff:192.0.2.1")):
             self.assertEqual(web.limits("a", first), web.limits("a", second))

@@ -204,9 +204,9 @@ def limits(user, address):
     found = {("account", name[:100]): FAILURES}
     ip = ipaddress.ip_address(address.partition("%")[0])
     ip = getattr(ip, "ipv4_mapped", None) or ip
-    if not ip.is_loopback:  # that is a proxy, for everybody
-        network = ipaddress.ip_network((ip, 64 if ip.version == 6 else 32), False)
-        found["address", str(network)] = 4 * FAILURES
+    network = ipaddress.ip_network((ip, 64 if ip.version == 6 else 32), False)
+    # Behind a proxy, one address stands for everybody.
+    found["address", str(network)] = (20 if ip.is_loopback else 4) * FAILURES
     return found
 
 
@@ -374,7 +374,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/login":
             user, password = body.get("user"), body.get("password")
             if not (isinstance(user, str) and isinstance(password, str)
-                    and user.strip() and password and len(user) < 300
+                    and user.strip() and user.isprintable() and password
+                    and len(user) < 300
                     and len(password) < 1000):
                 return self._send(401, {"error": "login"})
             session, found = application.login(user, password,
