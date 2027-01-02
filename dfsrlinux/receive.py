@@ -15,6 +15,7 @@ from . import adconfig, frstrans
 from .directory import (
     Directory, DirectoryError, DomainControllers, ticket_cache)
 from .filestore import SambaAcls
+from .filters import Filter
 from .probe import choose_connection
 from .receiver import ReceiveError, Receiver, State
 
@@ -87,6 +88,7 @@ def run(args):
                                      args.target_principal, args.timeout)
     state = State(args.state)
     receiver = Receiver(target, state, folder.guid, acls)
+    receiver.set_filter(Filter(folder.files, folder.directories))
     with transport:
         transport.establish_connection(partnership.group_guid, connection)
         transport.establish_session(connection, folder.guid)

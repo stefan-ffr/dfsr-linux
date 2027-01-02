@@ -124,7 +124,8 @@ class Admin:
         return self.directory.child(group.dn, "Topology")
 
     def folders(self, group):
-        return self._children(self._content(group), "msDFSR-ContentSet")
+        return self._children(self._content(group), "msDFSR-ContentSet",
+                              ["msDFSR-FileFilter", "msDFSR-DirectoryFilter"])
 
     def members(self, group):
         return self._children(self._topology(group), "msDFSR-Member",
@@ -172,6 +173,26 @@ class Admin:
                      "msDFSR-ContentSet", {"msDFSR-FileFilter": FILE_FILTER})
         for member in self.members(group):
             self._subscribe(group, member, {})
+
+    def set_filter(self, group_name, name, files=None, directories=None):
+        """What is None stays as it is."""
+        group = self.group(group_name)
+        folder = next((f for f in self.folders(group)
+                       if f.text("name").lower() == name.lower()), None)
+        if folder is None:
+            raise adconfig.NotConfigured("no replicated folder named %s" % name)
+        for attribute, value in (("msDFSR-FileFilter", files),
+                                 ("msDFSR-DirectoryFilter", directories)):
+            if value is None:
+                continue
+            patterns = [p.strip() for p in value.split(",") if p.strip()]
+            for pattern in patterns:
+                if re.search(r'[\x00-\x1f<>:"/\\|]', pattern):
+                    raise DirectoryError("%r is not a pattern for a name"
+                                         % pattern)
+            self.directory.change(folder.dn, {
+                attribute: [", ".join(patterns)] if patterns else []})
+            self.log("changed %s: %s" % (attribute, ", ".join(patterns) or "-"))
 
     def add_member(self, group_name, host, paths=None):
         """paths: {folder: path on a Windows server}. dfsr-sync
@@ -410,6 +431,9 @@ class Admin:
             for folder in self.folders(group):
                 self.log("  folder %s  %s" % (folder.text("name"),
                                               adconfig.guid(folder)))
+                self.log("    not replicated: files %s; directories %s" % (
+                    folder.text("msDFSR-FileFilter") or "-",
+                    folder.text("msDFSR-DirectoryFilter") or "-"))
             members = self.members(group)
             names = {m.dn: m.text("msDFSR-ComputerReference", "(no computer)")
                      for m in members}
@@ -453,6 +477,14 @@ def main(argv=None):
     c.add_argument("--folder", action="append", default=[],
                    help="also create this replicated folder (repeatable)")
     command("add-folder", "add a replicated folder").add_argument("folder")
+    c = command("set-filter", "choose names that are not replicated. Files that "
+                "match from now on stay where they are, but every server has its "
+                "own from then on")
+    c.add_argument("folder")
+    c.add_argument("--files", metavar="PATTERNS",
+                   help="comma-separated, with * and ?, like '%s'. An empty "
+                        "value removes the filter" % FILE_FILTER)
+    c.add_argument("--directories", metavar="PATTERNS")
     c = command("add-member", "add a computer to a group")
     c.add_argument("host")
     c.add_argument("--path", action="append", default=[], type=folder_path,
@@ -489,6 +521,9 @@ def main(argv=None):
                 admin.add_folder(args.group, folder)
         elif args.command == "add-folder":
             admin.add_folder(args.group, args.folder)
+        elif args.command == "set-filter":
+            admin.set_filter(args.group, args.folder, args.files,
+                             args.directories)
         elif args.command == "add-member":
             admin.add_member(args.group, args.host, dict(args.path))
         elif args.command == "set-primary":

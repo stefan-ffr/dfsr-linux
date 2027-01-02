@@ -100,6 +100,32 @@ and refuses that partner.
 
 After many failures Windows waits several minutes before it connects again.
 
+### Signs of life ("version vector tombstones")
+
+- When its service starts, Windows Server 2022 sends an update named
+  `VersionVectorTombstone`: uid = GUID of the folder XOR GUID of its database,
+  version 2, `present` 1, all times 0, no parent. There is no file behind it.
+  The specification adds: again every 15 days, and a member that was quiet for
+  60 days is forgotten, announced by the same update with `present` 0.
+- Partners that are only connected through others have to hear of it, too.
+
+### File and directory filters
+
+Two members with Windows Server 2022, filters changed with
+`Set-DfsReplicatedFolder`.
+
+- Case does not matter. The console and PowerShell write the default
+  `~*, *.bak, *.tmp` into `msDFSR-FileFilter`.
+- Renaming a replicated file to a filtered name deletes it on the partner. The
+  file itself stays. Renamed back, it is a new file. Moving something into and
+  out of a filtered directory does the same.
+- If the partner deletes a directory, the filtered files in it are deleted, too.
+- **New filter:** every server silently forgets what matches. Nothing is deleted,
+  and later changes and deletions stay local. A forgotten file that is renamed to
+  an allowed name arrives at the partner as another file, next to the old one.
+- **Filter removed:** every matching file that still exists is new, so files that
+  were deleted on one server in the meantime come back.
+
 ## DFS namespaces
 
 - `dfsnd` reads both formats (`DomainV2`, `DomainV1`) as written by Windows.

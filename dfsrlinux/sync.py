@@ -27,6 +27,7 @@ from .directory import (
     Directory, DirectoryError, DomainControllers, load_smb_conf,
     ticket_cache)
 from .filestore import SambaAcls
+from .filters import Filter
 from .receiver import DIRECTORY_FLAGS, ReceiveError, Receiver, State
 from .replica import Replica
 from .scanner import Scanner
@@ -35,6 +36,7 @@ RETRY = 10            # seconds between two attempts to reach a partner
 CONFIG_INTERVAL = 300
 WAITING_INTERVAL = 60  # as long as there is nothing to do
 UNKNOWN_DELAY = 10  # from an unknown partner to a look into AD
+SIGN_INTERVAL = 15 * 86400  # between two signs of life, as on Windows
 CLEAN_INTERVAL = 600  # seconds between two looks at old conflicts
 MISSING_INTERVAL = 300  # before asking again for a folder the partner lacks
 CONFIG_LIFETIME = 4 * 3600  # how long a configuration counts without a DC
@@ -45,7 +47,8 @@ RESTART = object()  # a reason to end: begin again with a new configuration
 
 log = logging.getLogger("dfsr-sync")
 # local: the config.Folder
-Found = collections.namedtuple("Found", "group folder inbound partners local")
+Found = collections.namedtuple(
+    "Found", "group folder inbound partners local filter")
 
 
 def main(argv=None):
@@ -195,23 +198,25 @@ class Service:
         if found is None:
             raise adconfig.NotConfigured(
                 "[%s] group %s has no other usable member" % (folder.name, folder.group))
-        guids = [f.guid for f in found.folders
-                 if f.name.lower() == folder.folder.lower()]
-        if not guids:
+        same = [f for f in found.folders
+                if f.name.lower() == folder.folder.lower()]
+        if not same:
             raise adconfig.NotConfigured("[%s] no replicated folder named %s"
                                          % (folder.name, folder.folder))
+        guid = same[0].guid
         if not inbound and not partners:
             raise adconfig.NotConfigured("[%s] no enabled connection with a partner"
                                          % folder.name)
         for s in subscriptions:
-            if s.folder_guid == guids[0] and not s.enabled:
+            if s.folder_guid == guid and not s.enabled:
                 raise adconfig.NotConfigured("[%s] is disabled for this server"
                                              % folder.name)
-            if s.folder_guid == guids[0] and s.read_only:
+            if s.folder_guid == guid and s.read_only:
                 raise adconfig.NotConfigured(
                     "[%s] is read-only for this server, which is not supported"
                     % folder.name)
-        return Found(found.group_guid, guids[0], inbound, partners, folder)
+        return Found(found.group_guid, guid, inbound, partners, folder,
+                     Filter(same[0].files, same[0].directories))
 
     # --- threads ---
 
@@ -313,7 +318,7 @@ class Service:
 
     def _scan(self, folder, receiver):
         scanner = Scanner(receiver)
-        waiting = False
+        waiting, signed = False, None
         while True:
             with receiver.lock:  # the threads share one database connection
                 ready = receiver.state.synchronized or folder.primary
@@ -327,6 +332,12 @@ class Service:
                     if count:
                         print("%s: local changes: %d" % (folder.name, count),
                               flush=True)
+                    if (signed is None
+                            or time.monotonic() - signed > SIGN_INTERVAL):
+                        with receiver.lock:
+                            receiver.give_sign()
+                        receiver.changed()
+                        signed = time.monotonic()
             elif not waiting:
                 waiting = True
                 log.warning("%s: waiting for the first complete copy from a "
@@ -404,6 +415,9 @@ class Service:
             if found.local not in self.settings.folders:
                 print("[%s] from AD: path %s, share %s"
                       % (name, found.local.path, found.local.share))
+            print("[%s] not replicated: files %s; directories %s" % (
+                name, *(", ".join(p) or "-" for p in
+                        (found.filter.files, found.filter.directories))))
             print("[%s] receives from: %s" % (
                 name, ", ".join(sorted(found.inbound)) or "nobody"))
             print("[%s] sends to: %s" % (name, ", ".join(sorted(
@@ -433,6 +447,7 @@ class Service:
             state = stack.enter_context(contextlib.closing(State(folder.state)))
             path = folder.path if root is not None else os.path.realpath(folder.path)
             receiver = Receiver(path, state, found.folder, acls, root)
+            receiver.set_filter(found.filter)
             stack.pop_all()  # open until the end of the process
         return receiver
 

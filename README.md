@@ -162,11 +162,19 @@ dfsr-admin create-group RG --folder data
 dfsr-admin add-member RG linux1
 dfsr-admin add-member RG fs1 --path 'data=D:\Data'   # Windows
 dfsr-admin connect RG       # everyone with everyone
+dfsr-admin set-filter RG data --files '~*, *.bak, *.tmp' --directories 'cache*'
 dfsr-admin show RG
 ```
 
 Commands can be repeated; they only add what is missing. In a new group exactly
 one server starts with existing data: the one with `primary = yes`.
+
+File and directory filters work as on Windows, no matter which tool has set them:
+what matches is not replicated, and a replicated file that is renamed to such a
+name is deleted on the partners. A new filter deletes nothing; files that match
+stay on every server, but changes are not replicated any more. Without the filter
+they are replicated again like new files. If the versions differ by then, the
+older ones are kept in `.dfsr-staging`.
 
 ### SYSVOL between Samba domain controllers
 

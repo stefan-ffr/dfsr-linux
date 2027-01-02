@@ -140,6 +140,8 @@ class Versions(unittest.TestCase):
 
 
 class TwoWay(unittest.TestCase):
+    compared = receiver.GONE, receiver.PRESENT, receiver.SKIPPED
+
     def setUp(self):
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
@@ -164,8 +166,9 @@ class TwoWay(unittest.TestCase):
         self.assertEqual(changes, [0, 0])
         self.assertFalse(any(any(r) for r in results), results)
         self.assertEqual(self.a.tree(), self.b.tree())
-        self.assertEqual({u: r.order for u, r in self.a.state.objects()},
-                         {u: r.order for u, r in self.b.state.objects()})
+        self.assertEqual(*(
+            {u: r.order for u, r in m.state.objects() if r.state in self.compared}
+            for m in (self.a, self.b)))
         return self.a.tree()
 
     def fill(self):
@@ -704,6 +707,32 @@ class TwoWay(unittest.TestCase):
         os.rename(self.a.path("x"), self.a.path("y/x"))
         self.assertEqual(set(self.sync()), {"y", "y/x", "y/x/m"})
 
+    def test_signs_of_life(self):
+        self.a.write("x", b"1")
+        self.sync()
+        uid = receiver.sign_uid(self.a.folder, self.a.state.db)
+        self.a.receiver.give_sign()
+        self.assertFalse(self.b.fetch_from(self.a).failed)
+        # Others hear of it here, too, although there is no file.
+        sent = [u for u in self.b.state.versions(self.b.state.everything(),
+                                                 (0, 1), 100)
+                if receiver.is_sign(u)]
+        self.assertEqual([(u.uid, u.present, u.gvsn_db) for u in sent],
+                         [(uid, 1, self.a.state.db)])
+        # Somebody thinks that a has gone.
+        version = self.b.state.version + 1
+        self.b.state.commit([(sent[0]._replace(
+            present=0, clock=5, gvsn_db=self.b.state.db, gvsn_version=version),
+            receiver.SKIPPED, None)], version)
+        for member, other in (self.a, self.b), (self.b, self.a):
+            self.assertFalse(member.fetch_from(other).failed)
+        last = receiver.unpack(self.b.state.get(uid).raw)
+        self.assertEqual((last.present, last.gvsn_db), (1, self.a.state.db))
+        self.assertEqual(set(self.sync()), {"x"})
+
+    def disturb(self, chance):
+        """For other classes. None: the end of the random changes."""
+
     def test_random_changes_while_receiving(self):
         for seed in range(15):
             with self.subTest(seed=seed):
@@ -760,10 +789,12 @@ class TwoWay(unittest.TestCase):
                             for _ in range(chance.randrange(6)):
                                 change(member)
                             member.scanner.scan()
+                        self.disturb(chance)
                         for member, other in ((self.a, self.b), (self.b, self.a)):
                             self.changes = 6
                             member.fetch_from(other)
                 self.changes = 0
+                self.disturb(None)
                 # One side may have moved something into a directory that the
                 # other one has deleted. That takes one more round.
                 self.sync(8, failures=3)

@@ -11,7 +11,8 @@ log = logging.getLogger("dfsr-config")
 SYSVOL_GROUP = "Domain System Volume"  # these names are the same everywhere
 SYSVOL_FOLDER = "SYSVOL Share"
 
-Folder = namedtuple("Folder", "name guid")
+# files, directories: patterns of names that are not replicated
+Folder = namedtuple("Folder", "name guid files directories", defaults=["", ""])
 Connection = namedtuple("Connection", "guid enabled dn", defaults=[None])
 Partnership = namedtuple(
     "Partnership", "group_name group_guid folders inbound outbound")
@@ -177,9 +178,11 @@ def read_partnership(directory, group_name, own_host, partner_host):
     group = find_group(directory, group_name)
 
     folders = [
-        Folder(e.text("name"), guid(e)) for e in directory.search(
+        Folder(e.text("name"), guid(e), e.text("msDFSR-FileFilter", ""),
+               e.text("msDFSR-DirectoryFilter", "")) for e in directory.search(
             group.dn, "sub", "(objectClass=msDFSR-ContentSet)",
-            ["objectGUID", "name"])]
+            ["objectGUID", "name", "msDFSR-FileFilter",
+             "msDFSR-DirectoryFilter"])]
 
     members = {}
     for e in directory.search(group.dn, "sub", "(objectClass=msDFSR-Member)",

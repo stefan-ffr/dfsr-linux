@@ -181,7 +181,8 @@ class SambaAD(unittest.TestCase):
         p = adconfig.read_partnership(
             self.directory, "RG1", "deb1.dfsrlab.test", "fs1.dfsrlab.test")
         self.assertEqual(p.group_guid, self.ids["group"])
-        self.assertEqual(p.folders, [("data", self.ids["folder"])])
+        self.assertEqual([f[:2] for f in p.folders],
+                         [("data", self.ids["folder"])])
         self.assertEqual([c[:2] for c in p.inbound], [(self.ids["inbound"], True)])
         self.assertEqual([c[:2] for c in p.outbound], [(self.ids["outbound"], True)])
         with self.assertRaises(adconfig.DirectoryError):
@@ -238,6 +239,14 @@ class SambaAD(unittest.TestCase):
 
         # Repeating changes nothing, and a disabled connection is enabled.
         self.assertEqual("", self.run_admin("create-group", name, "--folder", "one"))
+        self.assertIn("files ~*, *.bak, *.tmp; directories -",
+                      self.run_admin("show", name))
+        self.run_admin("set-filter", name, "ONE", "--directories", "cache*,x")
+        self.assertIn("files ~*, *.bak, *.tmp; directories cache*, x",
+                      self.run_admin("show", name))
+        self.run_admin("set-filter", name, "one", "--files", "")
+        self.assertIn("files -; directories cache*, x",
+                      self.run_admin("show", name))
         self.assertEqual("", self.run_admin("add-member", name, "fs1",
                                             "--path", "one=D:\\Data"))
         self.assertEqual("", self.run_admin("connect", name, "fs1", "deb1"))

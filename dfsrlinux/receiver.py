@@ -34,9 +34,11 @@ from uuid import UUID, uuid4
 from . import frstrans, marshal, ndr, xpress
 from .filestore import (REPARSE_POINT, ObjectWriter, Unsupported,
                         metadata_digest, to_filetime)
+from .filters import Filter
 
 STAGING = ".dfsr-staging"
 FOREIGN = "foreign"
+FENCE = 3  # what Windows uses for ordinary changes
 PREEXISTING = "preexisting"
 CLEAN_ERRORS = OSError, RecursionError  # users may have made very deep trees
 KEEP = 3600      # seconds in which nothing is deleted from FOREIGN
@@ -106,6 +108,19 @@ def order(update):
         update.fence, update.is_directory, update.created, update.clock,
         update.uid_db.bytes_le.hex(), update.uid_version,
         update.gvsn_db.bytes_le.hex(), update.gvsn_version)
+
+
+def is_sign(update):
+    """Not a file, but a sign of life of a member or the news that it is gone.
+
+    [MS-FRS2] 3.3.4.6.2, "version vector tombstones". Windows sends one when the
+    service starts and every 15 days, and forgets members that were quiet for 60
+    days."""
+    return update.uid_version == 2
+
+
+def sign_uid(folder, db):
+    return UUID(int=folder.int ^ db.int), 2
 
 
 def key(uid):
@@ -303,9 +318,11 @@ class State:
             # One query per value lets SQLite use the index for the order, too.
             some = [raw for value in present for raw in self._db.execute(
                 "SELECT raw, number FROM objects WHERE origin = ? AND present = ? "
-                "AND number > ? AND number <= ? ORDER BY number LIMIT ?",
+                "AND number > ? AND number <= ? "
+                "AND (state != ? OR uid LIKE '%-2') "  # see is_sign()
+                "ORDER BY number LIMIT ?",
                 (db.bytes_le.hex(), value, "%016x" % low, "%016x" % high,
-                 limit - len(found)))]
+                 SKIPPED, limit - len(found)))]
             some.sort(key=lambda row: row[1])
             found += [unpack(raw) for raw, _ in some[:limit - len(found)]]
         return found
@@ -378,6 +395,38 @@ class State:
              key((update.gvsn_db, update.gvsn_version)), order(update),
              pack(update), fold(update.name), *_position(update)))
 
+    def skip(self, uids, filter=None):
+        """Forget that these objects are stored here. Nobody is told."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if filter is not None:
+                self._db.execute("DELETE FROM info WHERE name LIKE 'listed %'")
+                self._remember("filter", filter)
+            self._db.executemany(
+                "UPDATE objects SET state = ?, seen = NULL WHERE uid = ?",
+                [(SKIPPED, key(uid)) for uid in uids])
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
+    def _remember(self, name, value):
+        self._db.execute("INSERT OR REPLACE INTO info VALUES (?, ?)",
+                         (name, value))
+
+    @property
+    def filter(self):
+        """The filters that were used last, as a string, or None."""
+        return self._info("filter")
+
+    def listed(self, connection):
+        """Has this partner listed everything since the filters have changed?"""
+        return self._info("listed %s" % connection) is not None
+
+    def set_listed(self, connection):
+        if not self.listed(connection):
+            self._remember("listed %s" % connection, "")
+
     def put_gone(self, update):
         """If a power failure undoes this, the scanner finds the deletion."""
         with self._not_durable():
@@ -443,6 +492,8 @@ class Receiver:
         self.acls = acls
         self.lock = threading.RLock()  # for everything that changes something
         self._receiving = Turns()  # one partner after the other
+        self._runs = 0             # partners that are not finished yet
+        self.filter = Filter()
         self.changed = lambda: None    # called when partners have to look again
         self._partner = []             # version vector of the partner
         self._unsynced = set()         # directories with new names
@@ -484,6 +535,61 @@ class Receiver:
             os.rmdir(name, dir_fd=self._staging_fd)
         else:
             os.unlink(name, dir_fd=self._staging_fd)
+
+    def set_filter(self, filter):
+        """Call it before anything else."""
+        self.filter = filter
+        if self.state.filter != str(filter):
+            found = {self.root_uid: False}
+            records = dict(self.state.objects(PRESENT))
+
+            def hidden(uid):
+                way = []
+                while uid not in found:
+                    record = records.get(uid)
+                    way.append(uid)
+                    found[uid] = (record is not None and
+                                  filter(record.name, record.directory))
+                    if found[uid] or record is None:
+                        break
+                    uid = record.parent
+                found.update(dict.fromkeys(way, found[uid]))
+                return found[uid]
+
+            skipped = [uid for uid in records if hidden(uid)]
+            self.state.skip(skipped, str(filter))
+            if skipped:
+                log.warning("%d objects match the new filter and are not "
+                            "replicated any more", len(skipped))
+        for uid in self.staged():
+            record = self.state.get(uid)
+            if record and record.state == SKIPPED:
+                self._keep_foreign(key(uid), self._staging_fd)
+
+    def _is_filtered(self, uid):
+        """Is this directory missing here because of a filter? Others are only
+        missing until their parents arrive."""
+        seen = set()
+        while uid != self.root_uid and uid not in seen:
+            seen.add(uid)
+            record = self.state.get(uid)
+            if record is None or record.state != SKIPPED:
+                return False
+            if self.filter(record.name, record.directory):
+                return True
+            uid = record.parent
+        return False
+
+    def _hide(self, uid):
+        """A partner has given a filtered name to an object that is here."""
+        self._move_away(uid, self.state.get(uid))
+        found = [uid]
+        for above in found:
+            found += self.state.children(above)
+        for one in found:
+            if self._staged(one):
+                self._keep_foreign(key(one), self._staging_fd)
+        self.state.skip(found)
 
     # --- where is an object? ---
 
@@ -811,6 +917,29 @@ class Receiver:
             if self._exists(new, staging):
                 self._discard(new)
 
+    def _put_back(self):
+        """Put objects in staging back that no partner tells about any more,
+        for example because it has a filter for the new name."""
+        for uid in self.staged():
+            record = self.state.get(uid)
+            if record is None or record.state != PRESENT:
+                continue
+            try:
+                parent = self._directory_fd(record.parent)
+            except (OSError, ReceiveError):
+                parent = None
+            try:
+                if parent is not None and not self._exists(record.name, parent):
+                    os.rename(key(uid), record.name, src_dir_fd=self._staging_fd,
+                              dst_dir_fd=parent)
+                    self._unsynced.add(record.parent)
+                    log.info("put back %s", record.name)
+                else:
+                    self._hide(uid)
+            finally:
+                if parent is not None:
+                    os.close(parent)
+
     def _remove(self, uid):
         """Delete a staged object. Unknown content of a directory is kept."""
         try:
@@ -903,9 +1032,26 @@ class Receiver:
         records = {uid: self.state.get(uid) for uid in latest}
         for uid, update in list(latest.items()):
             record = records[uid]
+            if is_sign(update):
+                del latest[uid]
+                if record is None or record.order < order(update):
+                    self.state.put(update, SKIPPED)
+                if (not update.present and uid
+                        == sign_uid(self.root_uid[0], self.state.db)):
+                    self.give_sign()
+                continue
             if (record and record.raw and update.present
                     and unpack(record.raw).name_conflict):
                 del latest[uid]  # has lost its name for good
+                continue
+            if (update.present and uid != self.root_uid
+                    and self.filter(update.name, update.is_directory)):
+                del latest[uid]
+                if record and record.order >= order(update):
+                    continue
+                if record and record.state == PRESENT:
+                    self._hide(uid)
+                self.state.put(update, SKIPPED)
                 continue
             if record and self._buried_elsewhere(record, update):
                 if (record.state == PRESENT and not self._staged(uid)
@@ -1015,6 +1161,12 @@ class Receiver:
                     except Unsupported as e:
                         old = self.state.get(update.uid)
                         if old and old.state == PRESENT:
+                            if (update.is_directory
+                                    and self._is_filtered(update.parent)):
+                                self._hide(update.uid)
+                                self.state.put(update, SKIPPED)
+                                skipped += 1
+                                continue
                             if update.is_directory:
                                 log.error("failed %s: %s", update.name, e)
                                 failed.append(update.uid)
@@ -1111,6 +1263,20 @@ class Receiver:
         return update._replace(
             clock=max(to_filetime(time.time_ns()), update.clock + 1),
             gvsn_db=self.state.db, gvsn_version=version, **fields)
+
+    def give_sign(self):
+        """Tell everybody that this member is still there, see is_sign()."""
+        version = self.state.version + 1
+        folder = self.root_uid[0]
+        uid, clock = sign_uid(folder, self.state.db), 0
+        old = self.state.get(uid)
+        if old:
+            old = unpack(old.raw)
+            clock = old.clock + (not old.present)
+        self.state.commit([(frstrans.Update(
+            1, 0, 0, FENCE, clock, 0, folder, bytes(20), bytes(16), *uid,
+            self.state.db, version, UUID(int=0), 0, "VersionVectorTombstone", 0),
+            SKIPPED, None)], version)
 
     def _bury(self, update):
         """Tell everybody that update has lost its name."""
@@ -1309,7 +1475,8 @@ class Receiver:
     def _outdated(self, update):
         """Has the object been changed locally during a pause?"""
         record = self.state.get(update.uid)
-        return (record is not None
+        # What was skipped is not here, so nothing is newer than the update.
+        return (record is not None and record.state != SKIPPED
                 and not self._buried_elsewhere(record, update)
                 and split_key(record.gvsn)[0] == self.state.db
                 and record.order > order(update)
@@ -1364,9 +1531,21 @@ class _Run:
         self._generation, self._vector = self._transport.version_vector(
             self._connection, self._folder)
         with receiver._receiving, receiver.lock:
-            wanted = subtract(self._vector, receiver.state.everything())
+            wanted = (subtract(self._vector, receiver.state.everything())
+                      if receiver.state.listed(self._connection)
+                      else self._vector)
         if not wanted:
             return Result(0, 0, 0, 0), self._generation
+        with receiver.lock:
+            receiver._runs += 1
+        try:
+            return self._complete(wanted), self._generation
+        finally:
+            with receiver.lock:
+                receiver._runs -= 1
+
+    def _complete(self, wanted):
+        receiver = self._receiver
         result, incomplete = self._apply(self._updates(wanted))
         for _ in range(10):
             if not incomplete:
@@ -1379,11 +1558,14 @@ class _Run:
                             again.skipped, result.failed + again.failed)
         if not result.failed:
             with receiver._receiving, receiver.lock:
+                if receiver._runs == 1:
+                    receiver._put_back()
                 receiver._sync_directories()
                 receiver.state.vector = union(receiver.state.vector,
                                               self._vector)
+                receiver.state.set_listed(self._connection)
                 receiver.changed()
-        return result, self._generation
+        return result
 
     def _apply(self, rest):
         receiver, transport = self._receiver, self._transport

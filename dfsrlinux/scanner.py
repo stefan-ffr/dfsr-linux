@@ -13,10 +13,9 @@ import time
 
 from . import frstrans
 from .filestore import ObjectReader
-from .receiver import (DIRECTORY_FLAGS, GONE, INCOMPLETE, PRESENT, STAGING,
+from .receiver import (DIRECTORY_FLAGS, FENCE, GONE, INCOMPLETE, PRESENT, STAGING,
                        ReceiveError, fingerprint, fold, same, unpack)
 
-FENCE = 3                  # what Windows uses for ordinary changes
 MAX_DEPTH = 200            # one open directory per level
 PORTION = 5                # seconds of reading before the results are published
 SETTLE = 2 * 10 ** 9       # leave files alone that were written just now (ns)
@@ -82,6 +81,8 @@ class Scanner:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue  # any other error: the whole directory is blocked
+            if self._receiver.filter(name, stat.S_ISDIR(info.st_mode)):
+                continue
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
                 self._warn(name, "neither a file nor a directory")
             elif info.st_dev != device:
