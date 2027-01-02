@@ -130,7 +130,8 @@ class Web(Base):
             self.assertEqual(code, 400, body[:40])
         for body in ({}, {"user": "a"}, {"user": "a", "password": 1},
                      {"user": " ", "password": "right"},
-                     {"user": "ad\u200bmin", "password": "right"}):
+                     *({"user": "ad%smin" % c, "password": "right"}
+                       for c in "\u200b\ufe0f\u034f\u115f")):
             self.assertEqual(self.post("/api/login", body)[0], 401)
 
     def test_wrong_password_says_nothing_more(self):
@@ -167,6 +168,17 @@ class Web(Base):
         self.login(password="broken")
         self.login(password="wrong")
         self.assertEqual(self.login()[1]["error"], "wait")
+
+    def test_address_from_a_proxy(self):
+        def attempt(user, address):
+            return self.post("/api/login", {"user": user, "password": "wrong"},
+                             X_Forwarded_For=address)[2]["error"]
+        for proxy, expected in (False, "wait"), (True, "login"):
+            self.server.proxy = proxy
+            for i in range(4 * web.FAILURES):
+                attempt("user%s%d" % (proxy, i), "192.0.2.9, 192.0.2.1")
+            self.assertEqual(attempt("other", "192.0.2.1, 192.0.2.2"), expected)
+        self.assertEqual(attempt("other", "192.0.2.1"), "wait")
 
     def test_parallel_attempts(self):
         failures = web.Failures()

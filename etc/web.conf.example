@@ -6,7 +6,9 @@
 ; can change is decided by Active Directory.
 ; allow = Domain Admins
 ; port = 8447
-; listen = ::                     ; also IPv4; 127.0.0.1 behind a proxy
+; listen = ::                     ; also IPv4; ::1 behind a proxy on this host
+; proxy = no                      ; yes: it adds the address of the client to
+;                                 ; X-Forwarded-For, needed to limit attempts
 ; PEM files that the user dfsr-web can read. Without them, the service creates
 ; a certificate of its own and logs its fingerprint.
 ; certificate = /etc/dfsr-linux/web.crt

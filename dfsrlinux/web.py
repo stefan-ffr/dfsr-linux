@@ -73,7 +73,8 @@ def read_config(path):
         section = parser["web"] if parser.has_section("web") else {}
     except (OSError, UnicodeDecodeError, configparser.Error) as e:
         raise ConfigError(str(e)) from e
-    unknown = set(section) - {"listen", "port", "allow", "certificate", "key", "dc"}
+    unknown = set(section) - {"listen", "port", "allow", "certificate", "key", "dc",
+                              "proxy"}
     if unknown or set(parser.sections()) - {"web"}:
         raise ConfigError("unknown setting: %s" % ", ".join(
             sorted(unknown | set(parser.sections()) - {"web"})))
@@ -86,7 +87,11 @@ def read_config(path):
         raise ConfigError("allow: nobody could log in")
     if bool(section.get("certificate")) != bool(section.get("key")):
         raise ConfigError("certificate and key belong together")
+    proxy = section.get("proxy", "no").lower()
+    if proxy not in ("yes", "no"):
+        raise ConfigError("proxy: yes or no")
     return {"listen": section.get("listen", "::"), "port": int(port), **names,
+            "proxy": proxy == "yes",
             "certificate": section.get("certificate"), "key": section.get("key")}
 
 
@@ -200,14 +205,20 @@ def limits(user, address):
     """AD takes names with and without accents for the same account."""
     name = user.strip().rpartition("\\")[2].partition("@")[0]
     name = "".join(c for c in unicodedata.normalize("NFKD", name)
-                   if not unicodedata.combining(c)).casefold()
+                   if unicodedata.category(c)[0] != "M").casefold()
     found = {("account", name[:100]): FAILURES}
     ip = ipaddress.ip_address(address.partition("%")[0])
     ip = getattr(ip, "ipv4_mapped", None) or ip
     network = ipaddress.ip_network((ip, 64 if ip.version == 6 else 32), False)
-    # Behind a proxy, one address stands for everybody.
-    found["address", str(network)] = (20 if ip.is_loopback else 4) * FAILURES
+    found["address", str(network)] = 4 * FAILURES
     return found
+
+
+def usual(user):
+    """No characters that AD ignores: with them, one account has many names."""
+    return user.isprintable() and not any(
+        unicodedata.category(c) in ("Mn", "Me") or c in "\u115f\u1160\u3164\uffa0"
+        for c in unicodedata.normalize("NFC", user))
 
 
 class Application:
@@ -345,6 +356,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def _client(self):
+        """The proxy on this host is the only one that can tell another address."""
+        address = self.client_address[0]
+        if self.server.proxy and ipaddress.ip_address(
+                address.partition("%")[0]).is_loopback:
+            last = self.headers.get("X-Forwarded-For", "").rpartition(",")[2]
+            with contextlib.suppress(ValueError):
+                return str(ipaddress.ip_address(last.strip()))
+        return address
+
     def _token(self):
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
@@ -374,12 +395,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/login":
             user, password = body.get("user"), body.get("password")
             if not (isinstance(user, str) and isinstance(password, str)
-                    and user.strip() and user.isprintable() and password
+                    and user.strip() and usual(user) and password
                     and len(user) < 300
                     and len(password) < 1000):
                 return self._send(401, {"error": "login"})
-            session, found = application.login(user, password,
-                                               self.client_address[0])
+            session, found = application.login(user, password, self._client())
             return self._send(200 if session else 401, found, headers=[
                 ("Set-Cookie", self._cookie(session.token))] if session else ())
         session = application.find(self._token())
@@ -405,8 +425,9 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, listen, port, application, context=None):
+    def __init__(self, listen, port, application, context=None, proxy=False):
         self.application, self._context = application, context
+        self.proxy = proxy
         self._free = threading.BoundedSemaphore(CONNECTIONS)
         self.address_family = (socket.AF_INET6 if ":" in listen
                                else socket.AF_INET)
@@ -460,7 +481,8 @@ def main(argv=None):
         context.load_cert_chain(certificate, key)
         fingerprint = _fingerprint(certificate)
         server = Server(config["listen"], config["port"],
-                        Application(config["allow"], config["dc"]), context)
+                        Application(config["allow"], config["dc"]), context,
+                        config["proxy"])
     except (ConfigError, OSError, ValueError, subprocess.CalledProcessError) as e:
         log.error("%s", e)
         return 1
